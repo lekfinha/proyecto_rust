@@ -9,6 +9,28 @@ The binary-splitting computation uses Malachite's arbitrary-precision
 cargo build --release
 ```
 
+### Command-line usage
+
+The normal command computes `e` to the requested number of digits after the
+decimal point:
+
+```sh
+target/release/e_computation [digits] [output-file]
+```
+
+`digits` must be a positive integer. It defaults to `100` and is limited to
+`1,000,000,000` by the CLI; available memory and runtime may impose much lower
+practical limits. If `output-file` is provided, the program writes the result
+there; otherwise it writes to standard output. Output has no trailing newline.
+
+Examples:
+
+```sh
+target/release/e_computation
+target/release/e_computation 1000
+target/release/e_computation 1000 e-1000.txt
+```
+
 Run the serial/parallel comparison on actual computations of `e`:
 
 ```sh
