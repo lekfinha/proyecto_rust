@@ -390,10 +390,9 @@ fn main() -> io::Result<()> {
     if first.as_deref() == Some("bench") {
         return run_benchmark(args);
     }
-    if first.as_deref() == Some("bench-mul") {
-        return run_multiplication_benchmark(args);
+    if first.as_deref() == Some("bench-e") {
+        return run_e_experiment_matrix(args);
     }
-
     let digits = first
         .map(|value| value.parse::<usize>())
         .transpose()
@@ -520,96 +519,140 @@ fn run_benchmark(mut args: impl Iterator<Item = String>) -> io::Result<()> {
     Ok(())
 }
 
-fn run_multiplication_benchmark(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+fn run_e_experiment_matrix(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let digits = parse_benchmark_arg(args.next(), "digits")?;
     let repetitions = parse_benchmark_arg(args.next(), "repetitions")?;
-    let limb_sizes: Vec<usize> = args
-        .map(|value| {
-            value.parse::<usize>().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "multiplication benchmark sizes must be positive integers",
-                )
-            })
-        })
-        .collect::<io::Result<_>>()?;
-    if repetitions == 0 || repetitions > 100 || limb_sizes.is_empty() || limb_sizes.contains(&0) {
-        return Err(invalid_multiplication_benchmark_args());
+    if args.next().is_some()
+        || digits == 0
+        || digits > 1_000_000_000
+        || repetitions == 0
+        || repetitions > 100
+    {
+        return Err(invalid_e_matrix_args());
     }
 
+    let baseline = ComputeOptions {
+        parallel: false,
+        ..DEFAULT_OPTIONS
+    };
+    let configurations = [
+        ("auto-cutoff-96", baseline),
+        (
+            "auto-cutoff-256",
+            ComputeOptions {
+                schoolbook_limit: 256,
+                ..baseline
+            },
+        ),
+        (
+            "auto-cutoff-512",
+            ComputeOptions {
+                schoolbook_limit: 512,
+                ..baseline
+            },
+        ),
+        (
+            "auto-cutoff-1024",
+            ComputeOptions {
+                schoolbook_limit: 1024,
+                ..baseline
+            },
+        ),
+        (
+            "auto-cutoff-96-reuse",
+            ComputeOptions {
+                reuse_fft_buffers: true,
+                ..baseline
+            },
+        ),
+        (
+            "auto-cutoff-96-parallel",
+            ComputeOptions {
+                parallel: true,
+                ..baseline
+            },
+        ),
+        (
+            "forced-schoolbook",
+            ComputeOptions {
+                multiplication: Multiplication::Schoolbook,
+                ..baseline
+            },
+        ),
+        (
+            "forced-fft",
+            ComputeOptions {
+                multiplication: Multiplication::Fft,
+                ..baseline
+            },
+        ),
+    ];
+
     #[cfg(feature = "allocation-stats")]
-    println!(
-        "limbs,algorithm,repetition,elapsed_ms,alloc_events,requested_bytes,starting_live_bytes,peak_live_bytes"
-    );
+    println!("digits,configuration,repetition,elapsed_ms,alloc_events,requested_bytes");
     #[cfg(not(feature = "allocation-stats"))]
-    println!("limbs,algorithm,repetition,elapsed_ms");
+    println!("digits,configuration,repetition,elapsed_ms");
 
-    for limb_count in limb_sizes {
-        let left = benchmark_operand(limb_count, 17);
-        let right = benchmark_operand(limb_count, 43);
-        let expected = left.to_biguint() * right.to_biguint();
-        let mut medians = Vec::new();
-
-        for (name, multiplication) in [
-            ("schoolbook", Multiplication::Schoolbook),
-            ("fft", Multiplication::Fft),
-        ] {
-            let options = ComputeOptions {
-                multiplication,
-                parallel: false,
-                reuse_fft_buffers: false,
-                ..DEFAULT_OPTIONS
-            };
-            if left.mul(&right, options).to_biguint() != expected {
+    let mut baseline_fingerprint = None;
+    let mut baseline_median = None;
+    for (name, options) in configurations {
+        let warmup = compute_e_with_options(digits, options);
+        if !matches_known_prefix(&warmup) {
+            return Err(io::Error::other(format!(
+                "{name} did not match the known prefix of e"
+            )));
+        }
+        let fingerprint = result_fingerprint(&warmup);
+        if let Some(expected) = baseline_fingerprint {
+            if expected != fingerprint {
                 return Err(io::Error::other(format!(
-                    "{name} multiplication failed exact-result validation at {limb_count} limbs"
+                    "{name} produced a different result from the baseline configuration"
                 )));
             }
+        } else {
+            baseline_fingerprint = Some(fingerprint);
+        }
+        drop(warmup);
 
-            let mut timings = Vec::with_capacity(repetitions);
-            for repetition in 1..=repetitions {
-                #[cfg(feature = "allocation-stats")]
-                let allocation_baseline = reset_allocation_metrics();
-                let start = Instant::now();
-                let product = left.mul(&right, options);
-                let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
-                #[cfg(feature = "allocation-stats")]
-                let metrics = read_allocation_metrics(allocation_baseline);
-                if product.to_biguint() != expected {
-                    return Err(io::Error::other(format!(
-                        "{name} multiplication failed exact-result validation at {limb_count} limbs"
-                    )));
-                }
-                timings.push(elapsed_ms);
-                #[cfg(feature = "allocation-stats")]
-                println!(
-                    "{limb_count},{name},{repetition},{elapsed_ms:.3},{},{},{},{}",
-                    metrics.events,
-                    metrics.requested_bytes,
-                    metrics.starting_live_bytes,
-                    metrics.peak_live_bytes,
-                );
-                #[cfg(not(feature = "allocation-stats"))]
-                println!("{limb_count},{name},{repetition},{elapsed_ms:.3}");
+        let mut timings = Vec::with_capacity(repetitions);
+        for repetition in 1..=repetitions {
+            #[cfg(feature = "allocation-stats")]
+            let allocation_baseline = reset_allocation_metrics();
+            let start = Instant::now();
+            let result = compute_e_with_options(digits, options);
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            #[cfg(feature = "allocation-stats")]
+            let metrics = read_allocation_metrics(allocation_baseline);
+            if !matches_known_prefix(&result)
+                || result_fingerprint(&result) != baseline_fingerprint.expect("baseline warmed")
+            {
+                return Err(io::Error::other(format!(
+                    "{name} produced an invalid or inconsistent result"
+                )));
             }
-            medians.push((name, median(timings)));
+            timings.push(elapsed_ms);
+            #[cfg(feature = "allocation-stats")]
+            println!(
+                "{digits},{name},{repetition},{elapsed_ms:.3},{},{}",
+                metrics.events, metrics.requested_bytes,
+            );
+            #[cfg(not(feature = "allocation-stats"))]
+            println!("{digits},{name},{repetition},{elapsed_ms:.3}");
         }
 
-        let schoolbook_ms = medians[0].1;
-        let fft_ms = medians[1].1;
+        let median_ms = median(timings);
+        let baseline_ms = *baseline_median.get_or_insert(median_ms);
+        let _change_pct = (median_ms / baseline_ms - 1.0) * 100.0;
+        #[cfg(feature = "allocation-stats")]
         println!(
-            "# {limb_count} limbs: schoolbook median {schoolbook_ms:.3} ms, FFT median {fft_ms:.3} ms, schoolbook/FFT ratio {:.3}x",
-            schoolbook_ms / fft_ms
+            "# {name}: instrumented median {median_ms:.3} ms; use uninstrumented build for timing comparisons"
+        );
+        #[cfg(not(feature = "allocation-stats"))]
+        println!(
+            "# {name}: median {median_ms:.3} ms; change vs auto-cutoff-96 serial fresh {_change_pct:+.2}%"
         );
     }
     Ok(())
-}
-
-fn benchmark_operand(limb_count: usize, seed: u32) -> BigNat {
-    let mut limbs: Vec<u32> = (0..limb_count)
-        .map(|index| ((index as u64 * 73 + seed as u64 * 31) % BASE) as u32)
-        .collect();
-    *limbs.last_mut().expect("limb count was validated") = seed;
-    BigNat { limbs }
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -620,6 +663,12 @@ fn median(mut values: Vec<f64>) -> f64 {
     } else {
         values[middle]
     }
+}
+
+fn result_fingerprint(result: &str) -> (usize, u64) {
+    let mut hasher = DefaultHasher::new();
+    result.hash(&mut hasher);
+    (result.len(), hasher.finish())
 }
 
 fn matches_known_prefix(result: &str) -> bool {
@@ -645,10 +694,10 @@ fn invalid_benchmark_args() -> io::Error {
     )
 }
 
-fn invalid_multiplication_benchmark_args() -> io::Error {
+fn invalid_e_matrix_args() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: e_computation bench-mul <repetitions> <limb-size> [limb-size ...]",
+        "usage: e_computation bench-e <digits> <repetitions>",
     )
 }
 
