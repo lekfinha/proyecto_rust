@@ -260,7 +260,7 @@ fn main() -> io::Result<()> {
     let value = compute_e(digits);
     match output_path {
         Some(path) => File::create(path)?.write_all(value.as_bytes())?,
-        None => println!("{value}"),
+        None => print!("{value}"),
     }
     Ok(())
 }
