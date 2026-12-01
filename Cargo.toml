@@ -8,3 +8,6 @@ num-bigint = "0.4"
 num-complex = "0.4"
 rayon = "1.10"
 rustfft = "6.4"
+
+[features]
+allocation-stats = []

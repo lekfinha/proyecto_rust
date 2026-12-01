@@ -2,15 +2,159 @@ use num_bigint::BigUint;
 use num_complex::Complex;
 use rayon::join;
 use rustfft::FftPlanner;
+#[cfg(feature = "allocation-stats")]
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
+#[cfg(feature = "allocation-stats")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 const LIMB_BITS: u32 = 15;
 const BASE: u64 = 1 << LIMB_BITS;
-const SCHOOLBOOK_LIMIT: usize = 96;
 const LEAF_TERMS: u32 = 32;
 const PARALLEL_CUTOFF: u32 = 256;
+const DEFAULT_SCHOOLBOOK_LIMIT: usize = 96;
+const KNOWN_E_PREFIX: &str = "2.71828182845904523536028747135266249775724709369995";
+
+#[cfg(feature = "allocation-stats")]
+struct CountingAllocator;
+
+#[cfg(feature = "allocation-stats")]
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+#[cfg(feature = "allocation-stats")]
+static ALLOCATION_EVENTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "allocation-stats")]
+static REQUESTED_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "allocation-stats")]
+static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "allocation-stats")]
+static PEAK_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "allocation-stats")]
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            record_allocation(layout.size());
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        if !pointer.is_null() {
+            LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
+        unsafe { System.dealloc(pointer, layout) };
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_pointer = unsafe { System.realloc(pointer, layout, new_size) };
+        if !new_pointer.is_null() {
+            ALLOCATION_EVENTS.fetch_add(1, Ordering::Relaxed);
+            REQUESTED_BYTES.fetch_add(new_size, Ordering::Relaxed);
+            if new_size >= layout.size() {
+                update_peak(
+                    LIVE_BYTES.fetch_add(new_size - layout.size(), Ordering::Relaxed) + new_size
+                        - layout.size(),
+                );
+            } else {
+                LIVE_BYTES.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
+        }
+        new_pointer
+    }
+}
+
+#[cfg(feature = "allocation-stats")]
+fn record_allocation(size: usize) {
+    ALLOCATION_EVENTS.fetch_add(1, Ordering::Relaxed);
+    REQUESTED_BYTES.fetch_add(size, Ordering::Relaxed);
+    let live_bytes = LIVE_BYTES.fetch_add(size, Ordering::Relaxed) + size;
+    update_peak(live_bytes);
+}
+
+#[cfg(feature = "allocation-stats")]
+fn update_peak(live_bytes: usize) {
+    let mut peak = PEAK_LIVE_BYTES.load(Ordering::Relaxed);
+    while live_bytes > peak {
+        match PEAK_LIVE_BYTES.compare_exchange_weak(
+            peak,
+            live_bytes,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(current) => peak = current,
+        }
+    }
+}
+
+#[cfg(feature = "allocation-stats")]
+#[derive(Clone, Copy)]
+struct AllocationMetrics {
+    events: usize,
+    requested_bytes: usize,
+    starting_live_bytes: usize,
+    peak_live_bytes: usize,
+}
+
+#[cfg(feature = "allocation-stats")]
+fn reset_allocation_metrics() -> usize {
+    ALLOCATION_EVENTS.store(0, Ordering::Relaxed);
+    REQUESTED_BYTES.store(0, Ordering::Relaxed);
+    let current = LIVE_BYTES.load(Ordering::Relaxed);
+    PEAK_LIVE_BYTES.store(current, Ordering::Relaxed);
+    current
+}
+
+#[cfg(feature = "allocation-stats")]
+fn read_allocation_metrics(baseline_live_bytes: usize) -> AllocationMetrics {
+    AllocationMetrics {
+        events: ALLOCATION_EVENTS.load(Ordering::Relaxed),
+        requested_bytes: REQUESTED_BYTES.load(Ordering::Relaxed),
+        starting_live_bytes: baseline_live_bytes,
+        peak_live_bytes: PEAK_LIVE_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ComputeOptions {
+    schoolbook_limit: usize,
+    multiplication: Multiplication,
+    parallel: bool,
+    reuse_fft_buffers: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Multiplication {
+    Automatic,
+    Schoolbook,
+    Fft,
+}
+
+const DEFAULT_OPTIONS: ComputeOptions = ComputeOptions {
+    schoolbook_limit: DEFAULT_SCHOOLBOOK_LIMIT,
+    multiplication: Multiplication::Automatic,
+    parallel: true,
+    reuse_fft_buffers: false,
+};
+
+#[derive(Default)]
+struct FftWorkspace {
+    left: Vec<Complex<f64>>,
+    right: Vec<Complex<f64>>,
+}
+
+thread_local! {
+    static FFT_WORKSPACE: RefCell<FftWorkspace> = RefCell::default();
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct BigNat {
@@ -79,14 +223,21 @@ impl BigNat {
         Self { limbs: result }
     }
 
-    fn mul(&self, other: &Self) -> Self {
+    fn mul(&self, other: &Self, options: ComputeOptions) -> Self {
         if self.limbs.is_empty() || other.limbs.is_empty() {
             return Self::zero();
         }
-        if self.limbs.len().min(other.limbs.len()) < SCHOOLBOOK_LIMIT {
-            return self.mul_schoolbook(other);
+        match options.multiplication {
+            Multiplication::Schoolbook => self.mul_schoolbook(other),
+            Multiplication::Fft => self.mul_fft(other, options.reuse_fft_buffers),
+            Multiplication::Automatic => {
+                if self.limbs.len().min(other.limbs.len()) < options.schoolbook_limit {
+                    self.mul_schoolbook(other)
+                } else {
+                    self.mul_fft(other, options.reuse_fft_buffers)
+                }
+            }
         }
-        self.mul_fft(other)
     }
 
     fn mul_schoolbook(&self, other: &Self) -> Self {
@@ -99,32 +250,13 @@ impl BigNat {
         Self::from_coefficients(coefficients)
     }
 
-    fn mul_fft(&self, other: &Self) -> Self {
-        let length = (self.limbs.len() + other.limbs.len()).next_power_of_two();
-        let mut left = vec![Complex::new(0.0, 0.0); length];
-        let mut right = vec![Complex::new(0.0, 0.0); length];
-        for (i, &limb) in self.limbs.iter().enumerate() {
-            left[i].re = limb as f64;
-        }
-        for (i, &limb) in other.limbs.iter().enumerate() {
-            right[i].re = limb as f64;
+    fn mul_fft(&self, other: &Self, reuse_buffers: bool) -> Self {
+        if reuse_buffers {
+            return FFT_WORKSPACE
+                .with(|workspace| workspace.borrow_mut().multiply(&self.limbs, &other.limbs));
         }
 
-        let mut planner = FftPlanner::<f64>::new();
-        let forward = planner.plan_fft_forward(length);
-        let inverse = planner.plan_fft_inverse(length);
-        forward.process(&mut left);
-        forward.process(&mut right);
-        for (a, b) in left.iter_mut().zip(right) {
-            *a *= b;
-        }
-        inverse.process(&mut left);
-
-        let coefficients = left
-            .into_iter()
-            .map(|value| (value.re / length as f64).round() as u64)
-            .collect();
-        Self::from_coefficients(coefficients)
+        FftWorkspace::default().multiply(&self.limbs, &other.limbs)
     }
 
     fn from_coefficients(coefficients: Vec<u64>) -> Self {
@@ -154,7 +286,43 @@ impl BigNat {
     }
 }
 
-fn binary_split(a: u32, b: u32) -> (BigNat, BigNat) {
+impl FftWorkspace {
+    fn multiply(&mut self, left_limbs: &[u32], right_limbs: &[u32]) -> BigNat {
+        let length = (left_limbs.len() + right_limbs.len()).next_power_of_two();
+        self.left.resize(length, Complex::new(0.0, 0.0));
+        self.right.resize(length, Complex::new(0.0, 0.0));
+        self.left.fill(Complex::new(0.0, 0.0));
+        self.right.fill(Complex::new(0.0, 0.0));
+        for (i, &limb) in left_limbs.iter().enumerate() {
+            self.left[i].re = limb as f64;
+        }
+        for (i, &limb) in right_limbs.iter().enumerate() {
+            self.right[i].re = limb as f64;
+        }
+
+        let mut planner = FftPlanner::<f64>::new();
+        let forward = planner.plan_fft_forward(length);
+        let inverse = planner.plan_fft_inverse(length);
+        forward.process(&mut self.left);
+        forward.process(&mut self.right);
+        for (left, right) in self.left.iter_mut().zip(&self.right) {
+            *left *= *right;
+        }
+        inverse.process(&mut self.left);
+
+        let coefficients = self
+            .left
+            .iter()
+            .map(|value| (value.re / length as f64).round() as u64)
+            .collect();
+        let result = BigNat::from_coefficients(coefficients);
+        self.left.clear();
+        self.right.clear();
+        result
+    }
+}
+
+fn binary_split(a: u32, b: u32, options: ComputeOptions) -> (BigNat, BigNat) {
     if b - a <= LEAF_TERMS {
         let mut p = BigNat::zero();
         let mut q = BigNat::one();
@@ -167,15 +335,21 @@ fn binary_split(a: u32, b: u32) -> (BigNat, BigNat) {
     }
 
     let middle = (a + b) / 2;
-    let ((left_p, left_q), (right_p, right_q)) = if b - a >= PARALLEL_CUTOFF {
-        join(|| binary_split(a, middle), || binary_split(middle, b))
+    let ((left_p, left_q), (right_p, right_q)) = if options.parallel && b - a >= PARALLEL_CUTOFF {
+        join(
+            || binary_split(a, middle, options),
+            || binary_split(middle, b, options),
+        )
     } else {
-        (binary_split(a, middle), binary_split(middle, b))
+        (
+            binary_split(a, middle, options),
+            binary_split(middle, b, options),
+        )
     };
 
-    let mut p = left_p.mul(&right_q);
+    let mut p = left_p.mul(&right_q, options);
     p.add_assign(&right_p);
-    let q = left_q.mul(&right_q);
+    let q = left_q.mul(&right_q, options);
     (p, q)
 }
 
@@ -191,8 +365,12 @@ fn terms_needed(digits: usize) -> u32 {
 }
 
 fn compute_e(digits: usize) -> String {
+    compute_e_with_options(digits, DEFAULT_OPTIONS)
+}
+
+fn compute_e_with_options(digits: usize, options: ComputeOptions) -> String {
     let n = terms_needed(digits + 16);
-    let (p, q) = binary_split(0, n);
+    let (p, q) = binary_split(0, n, options);
     let numerator = p.to_biguint() + q.to_biguint();
     let denominator = q.to_biguint();
     let scale = BigUint::from(10u32).pow(digits as u32);
@@ -208,8 +386,15 @@ fn compute_e(digits: usize) -> String {
 
 fn main() -> io::Result<()> {
     let mut args = env::args().skip(1);
-    let digits = args
-        .next()
+    let first = args.next();
+    if first.as_deref() == Some("bench") {
+        return run_benchmark(args);
+    }
+    if first.as_deref() == Some("bench-mul") {
+        return run_multiplication_benchmark(args);
+    }
+
+    let digits = first
         .map(|value| value.parse::<usize>())
         .transpose()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "digits must be an integer"))?
@@ -237,6 +422,236 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
+fn run_benchmark(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let digits = parse_benchmark_arg(args.next(), "digits")?;
+    let repetitions = parse_benchmark_arg(args.next(), "repetitions")?;
+    let schoolbook_limit = parse_benchmark_arg(args.next(), "schoolbook-limit")?;
+    let parallel = match args.next().as_deref() {
+        Some("serial") => false,
+        Some("parallel") => true,
+        _ => return Err(invalid_benchmark_args()),
+    };
+    let reuse_fft_buffers = match args.next().as_deref() {
+        Some("fresh") => false,
+        Some("reuse") => true,
+        _ => return Err(invalid_benchmark_args()),
+    };
+    if args.next().is_some()
+        || digits == 0
+        || digits > 1_000_000_000
+        || repetitions == 0
+        || repetitions > 100
+        || schoolbook_limit == 0
+    {
+        return Err(invalid_benchmark_args());
+    }
+
+    let options = ComputeOptions {
+        schoolbook_limit,
+        multiplication: Multiplication::Automatic,
+        parallel,
+        reuse_fft_buffers,
+    };
+
+    // Warm up the same configuration, then measure only computation and formatting.
+    let expected = compute_e_with_options(digits, options);
+    if !matches_known_prefix(&expected) {
+        return Err(io::Error::other(
+            "benchmark result does not match the known prefix of e",
+        ));
+    }
+    drop(expected);
+
+    #[cfg(feature = "allocation-stats")]
+    println!(
+        "digits,repetition,mul_cutoff,parallel,fft_buffers,elapsed_ms,alloc_events,requested_bytes,starting_live_bytes,peak_live_bytes"
+    );
+    #[cfg(not(feature = "allocation-stats"))]
+    println!("digits,repetition,mul_cutoff,parallel,fft_buffers,elapsed_ms");
+    let mut reference = None;
+    let mut timings = Vec::with_capacity(repetitions);
+    for repetition in 1..=repetitions {
+        #[cfg(feature = "allocation-stats")]
+        let allocation_baseline = reset_allocation_metrics();
+        let start = Instant::now();
+        let result = compute_e_with_options(digits, options);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        timings.push(elapsed_ms);
+        #[cfg(feature = "allocation-stats")]
+        let metrics = read_allocation_metrics(allocation_baseline);
+        if !matches_known_prefix(&result) {
+            return Err(io::Error::other(
+                "benchmark result does not match the known prefix of e",
+            ));
+        }
+        let mut hasher = DefaultHasher::new();
+        result.hash(&mut hasher);
+        let fingerprint = (result.len(), hasher.finish());
+        if let Some(expected) = reference {
+            if expected != fingerprint {
+                return Err(io::Error::other(
+                    "benchmark repetitions produced different results",
+                ));
+            }
+        } else {
+            reference = Some(fingerprint);
+        }
+        #[cfg(feature = "allocation-stats")]
+        println!(
+            "{digits},{repetition},{schoolbook_limit},{},{},{elapsed_ms:.3},{},{},{},{}",
+            if parallel { "parallel" } else { "serial" },
+            if reuse_fft_buffers { "reuse" } else { "fresh" },
+            metrics.events,
+            metrics.requested_bytes,
+            metrics.starting_live_bytes,
+            metrics.peak_live_bytes,
+        );
+        #[cfg(not(feature = "allocation-stats"))]
+        println!(
+            "{digits},{repetition},{schoolbook_limit},{},{},{elapsed_ms:.3}",
+            if parallel { "parallel" } else { "serial" },
+            if reuse_fft_buffers { "reuse" } else { "fresh" },
+        );
+    }
+    println!(
+        "# median compute time for {digits} digits: {:.3} ms",
+        median(timings)
+    );
+    Ok(())
+}
+
+fn run_multiplication_benchmark(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let repetitions = parse_benchmark_arg(args.next(), "repetitions")?;
+    let limb_sizes: Vec<usize> = args
+        .map(|value| {
+            value.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "multiplication benchmark sizes must be positive integers",
+                )
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    if repetitions == 0 || repetitions > 100 || limb_sizes.is_empty() || limb_sizes.contains(&0) {
+        return Err(invalid_multiplication_benchmark_args());
+    }
+
+    #[cfg(feature = "allocation-stats")]
+    println!(
+        "limbs,algorithm,repetition,elapsed_ms,alloc_events,requested_bytes,starting_live_bytes,peak_live_bytes"
+    );
+    #[cfg(not(feature = "allocation-stats"))]
+    println!("limbs,algorithm,repetition,elapsed_ms");
+
+    for limb_count in limb_sizes {
+        let left = benchmark_operand(limb_count, 17);
+        let right = benchmark_operand(limb_count, 43);
+        let expected = left.to_biguint() * right.to_biguint();
+        let mut medians = Vec::new();
+
+        for (name, multiplication) in [
+            ("schoolbook", Multiplication::Schoolbook),
+            ("fft", Multiplication::Fft),
+        ] {
+            let options = ComputeOptions {
+                multiplication,
+                parallel: false,
+                reuse_fft_buffers: false,
+                ..DEFAULT_OPTIONS
+            };
+            if left.mul(&right, options).to_biguint() != expected {
+                return Err(io::Error::other(format!(
+                    "{name} multiplication failed exact-result validation at {limb_count} limbs"
+                )));
+            }
+
+            let mut timings = Vec::with_capacity(repetitions);
+            for repetition in 1..=repetitions {
+                #[cfg(feature = "allocation-stats")]
+                let allocation_baseline = reset_allocation_metrics();
+                let start = Instant::now();
+                let product = left.mul(&right, options);
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+                #[cfg(feature = "allocation-stats")]
+                let metrics = read_allocation_metrics(allocation_baseline);
+                if product.to_biguint() != expected {
+                    return Err(io::Error::other(format!(
+                        "{name} multiplication failed exact-result validation at {limb_count} limbs"
+                    )));
+                }
+                timings.push(elapsed_ms);
+                #[cfg(feature = "allocation-stats")]
+                println!(
+                    "{limb_count},{name},{repetition},{elapsed_ms:.3},{},{},{},{}",
+                    metrics.events,
+                    metrics.requested_bytes,
+                    metrics.starting_live_bytes,
+                    metrics.peak_live_bytes,
+                );
+                #[cfg(not(feature = "allocation-stats"))]
+                println!("{limb_count},{name},{repetition},{elapsed_ms:.3}");
+            }
+            medians.push((name, median(timings)));
+        }
+
+        let schoolbook_ms = medians[0].1;
+        let fft_ms = medians[1].1;
+        println!(
+            "# {limb_count} limbs: schoolbook median {schoolbook_ms:.3} ms, FFT median {fft_ms:.3} ms, schoolbook/FFT ratio {:.3}x",
+            schoolbook_ms / fft_ms
+        );
+    }
+    Ok(())
+}
+
+fn benchmark_operand(limb_count: usize, seed: u32) -> BigNat {
+    let mut limbs: Vec<u32> = (0..limb_count)
+        .map(|index| ((index as u64 * 73 + seed as u64 * 31) % BASE) as u32)
+        .collect();
+    *limbs.last_mut().expect("limb count was validated") = seed;
+    BigNat { limbs }
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    if values.len() % 2 == 0 {
+        (values[middle - 1] + values[middle]) / 2.0
+    } else {
+        values[middle]
+    }
+}
+
+fn matches_known_prefix(result: &str) -> bool {
+    result.starts_with(&KNOWN_E_PREFIX[..KNOWN_E_PREFIX.len().min(result.len())])
+}
+
+fn parse_benchmark_arg(value: Option<String>, name: &str) -> io::Result<usize> {
+    value
+        .ok_or_else(invalid_benchmark_args)?
+        .parse::<usize>()
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("benchmark {name} must be a positive integer"),
+            )
+        })
+}
+
+fn invalid_benchmark_args() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "usage: e_computation bench <digits> <repetitions> <schoolbook-limit> <serial|parallel> <fresh|reuse>",
+    )
+}
+
+fn invalid_multiplication_benchmark_args() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "usage: e_computation bench-mul <repetitions> <limb-size> [limb-size ...]",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +660,7 @@ mod tests {
     fn multiplication_matches_small_integer_arithmetic() {
         for left in 0..500u32 {
             for right in 0..500u32 {
-                let actual = BigNat::from_u32(left).mul(&BigNat::from_u32(right));
+                let actual = BigNat::from_u32(left).mul(&BigNat::from_u32(right), DEFAULT_OPTIONS);
                 let expected = BigUint::from(left) * BigUint::from(right);
                 assert_eq!(actual.to_biguint(), expected);
             }
@@ -260,13 +675,72 @@ mod tests {
             left = left.mul_small(i);
             right = right.mul_small(401 - i);
         }
-        let actual = left.mul(&right).to_biguint();
+        let actual = left.mul(&right, DEFAULT_OPTIONS).to_biguint();
         let expected = left.to_biguint() * right.to_biguint();
         assert_eq!(actual, expected);
     }
 
     #[test]
+    fn forced_multiplication_algorithms_match_exact_arithmetic() {
+        let mut left = BigNat::one();
+        let mut right = BigNat::one();
+        for factor in 1..=300 {
+            left = left.mul_small(factor);
+            right = right.mul_small(301 - factor);
+        }
+        let expected = left.to_biguint() * right.to_biguint();
+        for multiplication in [Multiplication::Schoolbook, Multiplication::Fft] {
+            let options = ComputeOptions {
+                multiplication,
+                ..DEFAULT_OPTIONS
+            };
+            assert_eq!(left.mul(&right, options).to_biguint(), expected);
+        }
+    }
+
+    #[test]
     fn binary_split_produces_digits_of_e() {
         assert_eq!(&compute_e(20), "2.71828182845904523536");
+    }
+
+    #[test]
+    fn reused_fft_buffers_match_fresh_buffers() {
+        let mut left = BigNat::one();
+        let mut right = BigNat::one();
+        for i in 1..=400 {
+            left = left.mul_small(i);
+            right = right.mul_small(401 - i);
+        }
+        let fresh = left.mul(&right, DEFAULT_OPTIONS).to_biguint();
+        let reused = left
+            .mul(
+                &right,
+                ComputeOptions {
+                    reuse_fft_buffers: true,
+                    ..DEFAULT_OPTIONS
+                },
+            )
+            .to_biguint();
+        assert_eq!(fresh, reused);
+    }
+
+    #[test]
+    fn reused_fft_buffers_handle_different_sizes() {
+        let options = ComputeOptions {
+            schoolbook_limit: 1,
+            reuse_fft_buffers: true,
+            ..DEFAULT_OPTIONS
+        };
+        for factors in [120, 400, 180, 700] {
+            let mut value = BigNat::one();
+            for factor in 1..=factors {
+                value = value.mul_small(factor);
+            }
+            let expected = value.to_biguint();
+            assert_eq!(
+                value.mul(&value, options).to_biguint(),
+                &expected * &expected
+            );
+        }
     }
 }
