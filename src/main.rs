@@ -5,6 +5,8 @@ use num_bigint::BigUint;
 use rayon::join;
 #[cfg(feature = "allocation-stats")]
 use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(feature = "allocation-stats")]
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs::File;
@@ -17,6 +19,39 @@ use std::time::Instant;
 const LEAF_TERMS: u32 = 32;
 const PARALLEL_CUTOFF: u32 = 256;
 const KNOWN_E_PREFIX: &str = "2.71828182845904523536028747135266249775724709369995";
+#[cfg(feature = "allocation-stats")]
+const ALLOCATION_CATEGORIES: [AllocationCategory; 5] = [
+    AllocationCategory::Unscoped,
+    AllocationCategory::BinarySplitLeaf,
+    AllocationCategory::BinarySplitMerge,
+    AllocationCategory::FinalArithmetic,
+    AllocationCategory::Formatting,
+];
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum AllocationCategory {
+    #[cfg(feature = "allocation-stats")]
+    Unscoped,
+    BinarySplitLeaf,
+    BinarySplitMerge,
+    FinalArithmetic,
+    Formatting,
+}
+
+impl AllocationCategory {
+    #[cfg(feature = "allocation-stats")]
+    fn name(self) -> &'static str {
+        match self {
+            #[cfg(feature = "allocation-stats")]
+            Self::Unscoped => "unscoped_runtime",
+            Self::BinarySplitLeaf => "binary_split_leaf_arithmetic",
+            Self::BinarySplitMerge => "recursive_merge_arithmetic",
+            Self::FinalArithmetic => "final_arithmetic",
+            Self::Formatting => "decimal_formatting",
+        }
+    }
+}
 
 #[cfg(feature = "allocation-stats")]
 struct CountingAllocator;
@@ -33,6 +68,46 @@ static REQUESTED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "allocation-stats")]
 static PEAK_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "allocation-stats")]
+static CATEGORY_ALLOCATION_EVENTS: [AtomicUsize; ALLOCATION_CATEGORIES.len()] =
+    [const { AtomicUsize::new(0) }; ALLOCATION_CATEGORIES.len()];
+#[cfg(feature = "allocation-stats")]
+static CATEGORY_REQUESTED_BYTES: [AtomicUsize; ALLOCATION_CATEGORIES.len()] =
+    [const { AtomicUsize::new(0) }; ALLOCATION_CATEGORIES.len()];
+
+#[cfg(feature = "allocation-stats")]
+thread_local! {
+    static CURRENT_ALLOCATION_CATEGORY: Cell<AllocationCategory> =
+        const { Cell::new(AllocationCategory::Unscoped) };
+}
+
+#[cfg(feature = "allocation-stats")]
+struct AllocationScope(AllocationCategory);
+
+#[cfg(not(feature = "allocation-stats"))]
+struct AllocationScope;
+
+#[cfg(feature = "allocation-stats")]
+impl AllocationScope {
+    fn new(category: AllocationCategory) -> Self {
+        let previous = CURRENT_ALLOCATION_CATEGORY.with(|current| current.replace(category));
+        Self(previous)
+    }
+}
+
+#[cfg(not(feature = "allocation-stats"))]
+impl AllocationScope {
+    fn new(_category: AllocationCategory) -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "allocation-stats")]
+impl Drop for AllocationScope {
+    fn drop(&mut self) {
+        let _ = CURRENT_ALLOCATION_CATEGORY.try_with(|current| current.set(self.0));
+    }
+}
 
 #[cfg(feature = "allocation-stats")]
 unsafe impl GlobalAlloc for CountingAllocator {
@@ -54,8 +129,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_pointer = unsafe { System.realloc(pointer, layout, new_size) };
         if !new_pointer.is_null() {
-            ALLOCATION_EVENTS.fetch_add(1, Ordering::Relaxed);
-            REQUESTED_BYTES.fetch_add(new_size, Ordering::Relaxed);
+            record_reallocation(new_size);
             if new_size >= layout.size() {
                 update_peak(
                     LIVE_BYTES.fetch_add(new_size - layout.size(), Ordering::Relaxed) + new_size
@@ -73,8 +147,25 @@ unsafe impl GlobalAlloc for CountingAllocator {
 fn record_allocation(size: usize) {
     ALLOCATION_EVENTS.fetch_add(1, Ordering::Relaxed);
     REQUESTED_BYTES.fetch_add(size, Ordering::Relaxed);
+    record_category_allocation(size);
     let live_bytes = LIVE_BYTES.fetch_add(size, Ordering::Relaxed) + size;
     update_peak(live_bytes);
+}
+
+#[cfg(feature = "allocation-stats")]
+fn record_reallocation(size: usize) {
+    ALLOCATION_EVENTS.fetch_add(1, Ordering::Relaxed);
+    REQUESTED_BYTES.fetch_add(size, Ordering::Relaxed);
+    record_category_allocation(size);
+}
+
+#[cfg(feature = "allocation-stats")]
+fn record_category_allocation(size: usize) {
+    let category = CURRENT_ALLOCATION_CATEGORY
+        .try_with(|current| current.get() as usize)
+        .unwrap_or(AllocationCategory::Unscoped as usize);
+    CATEGORY_ALLOCATION_EVENTS[category].fetch_add(1, Ordering::Relaxed);
+    CATEGORY_REQUESTED_BYTES[category].fetch_add(size, Ordering::Relaxed);
 }
 
 #[cfg(feature = "allocation-stats")]
@@ -100,12 +191,20 @@ struct AllocationMetrics {
     requested_bytes: usize,
     starting_live_bytes: usize,
     peak_live_bytes: usize,
+    category_events: [usize; ALLOCATION_CATEGORIES.len()],
+    category_requested_bytes: [usize; ALLOCATION_CATEGORIES.len()],
 }
 
 #[cfg(feature = "allocation-stats")]
 fn reset_allocation_metrics() -> usize {
     ALLOCATION_EVENTS.store(0, Ordering::Relaxed);
     REQUESTED_BYTES.store(0, Ordering::Relaxed);
+    for counter in &CATEGORY_ALLOCATION_EVENTS {
+        counter.store(0, Ordering::Relaxed);
+    }
+    for counter in &CATEGORY_REQUESTED_BYTES {
+        counter.store(0, Ordering::Relaxed);
+    }
     let current = LIVE_BYTES.load(Ordering::Relaxed);
     PEAK_LIVE_BYTES.store(current, Ordering::Relaxed);
     current
@@ -118,6 +217,12 @@ fn read_allocation_metrics(baseline_live_bytes: usize) -> AllocationMetrics {
         requested_bytes: REQUESTED_BYTES.load(Ordering::Relaxed),
         starting_live_bytes: baseline_live_bytes,
         peak_live_bytes: PEAK_LIVE_BYTES.load(Ordering::Relaxed),
+        category_events: std::array::from_fn(|index| {
+            CATEGORY_ALLOCATION_EVENTS[index].load(Ordering::Relaxed)
+        }),
+        category_requested_bytes: std::array::from_fn(|index| {
+            CATEGORY_REQUESTED_BYTES[index].load(Ordering::Relaxed)
+        }),
     }
 }
 
@@ -168,6 +273,7 @@ impl BigNat {
 
 fn binary_split(a: u32, b: u32, options: ComputeOptions) -> (BigNat, BigNat) {
     if b - a <= LEAF_TERMS {
+        let _allocation_scope = AllocationScope::new(AllocationCategory::BinarySplitLeaf);
         let mut p = BigNat::zero();
         let mut q = BigNat::one();
         for k in (a + 1)..=b {
@@ -191,6 +297,7 @@ fn binary_split(a: u32, b: u32, options: ComputeOptions) -> (BigNat, BigNat) {
         )
     };
 
+    let _allocation_scope = AllocationScope::new(AllocationCategory::BinarySplitMerge);
     let mut p = left_p.mul(&right_q);
     p.add_assign(&right_p);
     let q = left_q.mul(&right_q);
@@ -215,10 +322,14 @@ fn compute_e(digits: usize) -> String {
 fn compute_e_with_options(digits: usize, options: ComputeOptions) -> String {
     let n = terms_needed(digits + 16);
     let (p, q) = binary_split(0, n, options);
-    let numerator = &p.0 + &q.0;
-    let denominator = q.0;
-    let scale = Natural::from(10u32).pow(digits as u64);
-    let scaled = numerator * scale / denominator;
+    let scaled = {
+        let _allocation_scope = AllocationScope::new(AllocationCategory::FinalArithmetic);
+        let numerator = &p.0 + &q.0;
+        let denominator = q.0;
+        let scale = Natural::from(10u32).pow(digits as u64);
+        numerator * scale / denominator
+    };
+    let _allocation_scope = AllocationScope::new(AllocationCategory::Formatting);
     let mut text = scaled.to_string();
     if text.len() <= digits {
         let zeros = "0".repeat(digits + 1 - text.len());
@@ -236,6 +347,9 @@ fn main() -> io::Result<()> {
     }
     if first.as_deref() == Some("bench-e") {
         return run_e_experiment_matrix(args);
+    }
+    if first.as_deref() == Some("bench-alloc") {
+        return run_allocation_profile(args);
     }
     let digits = first
         .map(|value| value.parse::<usize>())
@@ -347,6 +461,67 @@ fn run_benchmark(mut args: impl Iterator<Item = String>) -> io::Result<()> {
         median(timings)
     );
     Ok(())
+}
+
+fn run_allocation_profile(args: impl Iterator<Item = String>) -> io::Result<()> {
+    #[cfg(not(feature = "allocation-stats"))]
+    {
+        let _ = args;
+        return Err(io::Error::other(
+            "bench-alloc requires a build with --features allocation-stats",
+        ));
+    }
+
+    #[cfg(feature = "allocation-stats")]
+    {
+        let mut args = args;
+        let digits = parse_benchmark_arg(args.next(), "digits")?;
+        let parallel = match args.next().as_deref() {
+            Some("serial") => false,
+            Some("parallel") => true,
+            _ => return Err(invalid_allocation_profile_args()),
+        };
+        if args.next().is_some() || digits == 0 || digits > 1_000_000_000 {
+            return Err(invalid_allocation_profile_args());
+        }
+
+        let options = ComputeOptions { parallel };
+        let allocation_baseline = reset_allocation_metrics();
+        let start = Instant::now();
+        let result = compute_e_with_options(digits, options);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let metrics = read_allocation_metrics(allocation_baseline);
+        if !matches_known_prefix(&result) {
+            return Err(io::Error::other(
+                "allocation profile result does not match the known prefix of e",
+            ));
+        }
+
+        let mode = if parallel { "parallel" } else { "serial" };
+        println!(
+            "digits={digits},mode={mode},elapsed_ms={elapsed_ms:.3},total_alloc_events={},total_requested_bytes={},starting_live_bytes={},peak_live_bytes={},peak_growth_bytes={}",
+            metrics.events,
+            metrics.requested_bytes,
+            metrics.starting_live_bytes,
+            metrics.peak_live_bytes,
+            metrics
+                .peak_live_bytes
+                .saturating_sub(metrics.starting_live_bytes),
+        );
+        println!("category,alloc_events,requested_bytes");
+        for (index, category) in ALLOCATION_CATEGORIES.iter().enumerate() {
+            println!(
+                "{},{},{}",
+                category.name(),
+                metrics.category_events[index],
+                metrics.category_requested_bytes[index],
+            );
+        }
+        println!(
+            "# Malachite arithmetic is scoped by operation; unscoped_runtime includes Rayon/runtime allocations"
+        );
+        Ok(())
+    }
 }
 
 fn run_e_experiment_matrix(mut args: impl Iterator<Item = String>) -> io::Result<()> {
@@ -470,6 +645,14 @@ fn invalid_benchmark_args() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         "usage: e_computation bench <digits> <repetitions> <serial|parallel>",
+    )
+}
+
+#[cfg(feature = "allocation-stats")]
+fn invalid_allocation_profile_args() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "usage: e_computation bench-alloc <digits> <serial|parallel>",
     )
 }
 

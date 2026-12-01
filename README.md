@@ -64,6 +64,21 @@ target/release/e_computation bench-e 50000 7
 The counting allocator adds overhead, so use an ordinary release build for
 timing comparisons and the instrumented build for allocation data. The
 single-configuration `bench` command also reports starting and peak live heap.
+
+For allocation attribution by operation, run one instrumented computation:
+
+```sh
+target/release/e_computation bench-alloc 1000000 parallel
+```
+
+The report separates leaf arithmetic, recursive merge arithmetic, final
+arithmetic, decimal formatting, and unscoped runtime allocations (including
+Rayon). Arithmetic categories count allocations made while calling Malachite
+operations at those sites; they do not provide stack traces inside Malachite.
+Requested bytes are cumulative allocation traffic, while peak live bytes are
+the maximum simultaneous process allocations observed by the counting
+allocator.
+
 For total process peak RSS, wrap the ordinary build with GNU `time`:
 
 ```sh
