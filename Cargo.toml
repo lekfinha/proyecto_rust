@@ -3,12 +3,19 @@ name = "e_computation"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 malachite = { version = "0.14.0", default-features = false, features = ["std", "naturals_and_integers"] }
 rayon = "1.10"
 
 [features]
 allocation-stats = []
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-rayon = { version = "1.3", features = ["no-bundler"] }
 
 [dev-dependencies]
 num-bigint = "0.4"

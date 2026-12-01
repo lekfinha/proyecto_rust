@@ -88,3 +88,30 @@ For total process peak RSS, wrap the ordinary build with GNU `time`:
 The known-prefix check and cross-configuration fingerprint check do not
 independently prove every digit correct; compare full output against an
 independent implementation when validating precision.
+
+### Browser (WebAssembly)
+
+The WebAssembly library exports `compute_e_browser(digits)`. It accepts a
+precision from 1 to 1,000,000 digits and reports invalid values as JavaScript
+errors. The demo initializes a Rayon thread pool and computes in a Web Worker
+so the page remains responsive. Other callers must initialize the generated
+`initThreadPool(numThreads)` export after loading the module and before
+calling `compute_e_browser`.
+
+WASM threads require nightly Rust with `rust-src`, the atomics and bulk-memory
+target features, and cross-origin isolation headers. Install the toolchain and
+`wasm-pack` if needed, then build the threaded package:
+
+```sh
+rustup toolchain install nightly --component rust-src --target wasm32-unknown-unknown
+cargo install wasm-pack
+RUSTFLAGS='-C target-feature=+atomics,+bulk-memory' \
+  rustup run nightly wasm-pack build --target web --out-dir web/pkg . \
+  -- -Z build-std=panic_abort,std
+python3 web/serve.py
+```
+
+If `wasm-pack` is not found after installation, add `$HOME/.cargo/bin` to
+`PATH`. Open <http://127.0.0.1:8000/> and choose a precision. The included
+server sets the COOP/COEP headers required by `SharedArrayBuffer`. The generated
+`web/pkg/` directory is ignored by Git.

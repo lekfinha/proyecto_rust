@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Compute e with Rust and WebAssembly</title>
+  </head>
+  <body>
+    <main>
+      <h1>Compute e</h1>
+      <label for="digits">Digits after the decimal point (1–1,000,000)</label>
+      <input id="digits" type="number" min="1" max="1000000" step="1" value="1000">
+      <button id="compute">Compute</button>
+      <p id="status" role="status" aria-live="polite"></p>
+      <pre id="result"></pre>
+    </main>
+    <script type="module">
+      const digits = document.querySelector("#digits");
+      const button = document.querySelector("#compute");
+      const status = document.querySelector("#status");
+      const result = document.querySelector("#result");
+      const worker = new Worker("./worker.js", { type: "module" });
+      let startedAt;
+
+      if (!crossOriginIsolated) {
+        status.textContent =
+          "Threaded WebAssembly needs cross-origin isolation; start the included server.";
+        button.disabled = true;
+      }
+
+      button.addEventListener("click", () => {
+        if (!digits.reportValidity()) return;
+        result.textContent = "";
+        status.textContent = "Computing…";
+        button.disabled = true;
+        startedAt = performance.now();
+        worker.postMessage(Number(digits.value));
+      });
+
+      worker.addEventListener("message", ({ data }) => {
+        button.disabled = false;
+        if (data.error) {
+          status.textContent = `Error: ${data.error}`;
+          return;
+        }
+        result.textContent = data.result;
+        status.textContent =
+          `Finished in ${((performance.now() - startedAt) / 1000).toFixed(2)} s using ${data.threadCount} Rayon threads`;
+      });
+
+      worker.addEventListener("error", (event) => {
+        button.disabled = false;
+        status.textContent = `Worker error: ${event.message}`;
+      });
+    </script>
+  </body>
+</html>

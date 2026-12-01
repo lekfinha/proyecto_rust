@@ -6,3 +6,4 @@ main.*
 # Added by cargo
 
 /target
+/web/pkg/
