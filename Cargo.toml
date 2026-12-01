@@ -4,10 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-num-bigint = "0.4"
-num-complex = "0.4"
+malachite = { version = "0.14.0", default-features = false, features = ["std", "naturals_and_integers"] }
 rayon = "1.10"
-rustfft = "6.4"
 
 [features]
 allocation-stats = []
+
+[dev-dependencies]
+num-bigint = "0.4"
