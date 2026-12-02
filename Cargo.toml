@@ -4,7 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-num-bigint = "0.4"
-num-complex = "0.4"
 rayon = "1.10"
-rustfft = "6.4"
+rug = { version = "1.26", optional = true }
+
+[dev-dependencies]
+num-bigint = "0.4"
+rand = "0.9"
+
+[features]
+gmp = ["rug"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

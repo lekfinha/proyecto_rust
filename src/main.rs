@@ -1,158 +1,21 @@
-use num_bigint::BigUint;
-use num_complex::Complex;
+mod bignat;
+mod division;
+mod ntt;
+
+#[cfg(feature = "gmp")]
+mod gmp_engine;
+
+use bignat::BigNat;
 use rayon::join;
-use rustfft::FftPlanner;
 use std::env;
 use std::fs::File;
 use std::io::{self, Write};
+use std::time::Instant;
 
-const LIMB_BITS: u32 = 15;
-const BASE: u64 = 1 << LIMB_BITS;
-const SCHOOLBOOK_LIMIT: usize = 96;
+/// Below this term-count, computing P/Q sequentially beats the overhead of
+/// spawning two rayon tasks.
 const LEAF_TERMS: u32 = 32;
 const PARALLEL_CUTOFF: u32 = 256;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct BigNat {
-    // Little-endian base-2^15 limbs.
-    limbs: Vec<u32>,
-}
-
-impl BigNat {
-    fn zero() -> Self {
-        Self { limbs: Vec::new() }
-    }
-
-    fn one() -> Self {
-        Self { limbs: vec![1] }
-    }
-
-    #[cfg(test)]
-    fn from_u32(value: u32) -> Self {
-        if value == 0 {
-            return Self::zero();
-        }
-        let mut value = value;
-        let mut limbs = Vec::new();
-        while value != 0 {
-            limbs.push(value & (BASE as u32 - 1));
-            value >>= LIMB_BITS;
-        }
-        Self { limbs }
-    }
-
-    fn normalize(&mut self) {
-        while self.limbs.last() == Some(&0) {
-            self.limbs.pop();
-        }
-    }
-
-    fn add_assign(&mut self, other: &Self) {
-        let length = self.limbs.len().max(other.limbs.len());
-        self.limbs.resize(length, 0);
-        let mut carry = 0u64;
-        for i in 0..length {
-            let sum =
-                self.limbs[i] as u64 + other.limbs.get(i).copied().unwrap_or(0) as u64 + carry;
-            self.limbs[i] = (sum % BASE) as u32;
-            carry = sum / BASE;
-        }
-        if carry != 0 {
-            self.limbs.push(carry as u32);
-        }
-    }
-
-    fn mul_small(&self, factor: u32) -> Self {
-        if factor == 0 || self.limbs.is_empty() {
-            return Self::zero();
-        }
-        let mut result = Vec::with_capacity(self.limbs.len() + 1);
-        let mut carry = 0u64;
-        for &limb in &self.limbs {
-            let value = limb as u64 * factor as u64 + carry;
-            result.push((value % BASE) as u32);
-            carry = value / BASE;
-        }
-        if carry != 0 {
-            result.push(carry as u32);
-        }
-        Self { limbs: result }
-    }
-
-    fn mul(&self, other: &Self) -> Self {
-        if self.limbs.is_empty() || other.limbs.is_empty() {
-            return Self::zero();
-        }
-        if self.limbs.len().min(other.limbs.len()) < SCHOOLBOOK_LIMIT {
-            return self.mul_schoolbook(other);
-        }
-        self.mul_fft(other)
-    }
-
-    fn mul_schoolbook(&self, other: &Self) -> Self {
-        let mut coefficients = vec![0u64; self.limbs.len() + other.limbs.len()];
-        for (i, &left) in self.limbs.iter().enumerate() {
-            for (j, &right) in other.limbs.iter().enumerate() {
-                coefficients[i + j] += left as u64 * right as u64;
-            }
-        }
-        Self::from_coefficients(coefficients)
-    }
-
-    fn mul_fft(&self, other: &Self) -> Self {
-        let length = (self.limbs.len() + other.limbs.len()).next_power_of_two();
-        let mut left = vec![Complex::new(0.0, 0.0); length];
-        let mut right = vec![Complex::new(0.0, 0.0); length];
-        for (i, &limb) in self.limbs.iter().enumerate() {
-            left[i].re = limb as f64;
-        }
-        for (i, &limb) in other.limbs.iter().enumerate() {
-            right[i].re = limb as f64;
-        }
-
-        let mut planner = FftPlanner::<f64>::new();
-        let forward = planner.plan_fft_forward(length);
-        let inverse = planner.plan_fft_inverse(length);
-        forward.process(&mut left);
-        forward.process(&mut right);
-        for (a, b) in left.iter_mut().zip(right) {
-            *a *= b;
-        }
-        inverse.process(&mut left);
-
-        let coefficients = left
-            .into_iter()
-            .map(|value| (value.re / length as f64).round() as u64)
-            .collect();
-        Self::from_coefficients(coefficients)
-    }
-
-    fn from_coefficients(coefficients: Vec<u64>) -> Self {
-        let mut limbs = Vec::with_capacity(coefficients.len() + 1);
-        let mut carry = 0u64;
-        for coefficient in coefficients {
-            let value = coefficient + carry;
-            limbs.push((value % BASE) as u32);
-            carry = value / BASE;
-        }
-        while carry != 0 {
-            limbs.push((carry % BASE) as u32);
-            carry /= BASE;
-        }
-        let mut result = Self { limbs };
-        result.normalize();
-        result
-    }
-
-    fn to_biguint(&self) -> BigUint {
-        let mut result = BigUint::default();
-        for &limb in self.limbs.iter().rev() {
-            result <<= LIMB_BITS;
-            result += limb;
-        }
-        result
-    }
-}
 
 fn binary_split(a: u32, b: u32) -> (BigNat, BigNat) {
     if b - a <= LEAF_TERMS {
@@ -160,7 +23,7 @@ fn binary_split(a: u32, b: u32) -> (BigNat, BigNat) {
         let mut q = BigNat::one();
         for k in (a + 1)..=b {
             p = p.mul_small(k);
-            p.add_assign(&BigNat::one());
+            p += &BigNat::one();
             q = q.mul_small(k);
         }
         return (p, q);
@@ -173,9 +36,9 @@ fn binary_split(a: u32, b: u32) -> (BigNat, BigNat) {
         (binary_split(a, middle), binary_split(middle, b))
     };
 
-    let mut p = left_p.mul(&right_q);
-    p.add_assign(&right_p);
-    let q = left_q.mul(&right_q);
+    let mut p = &left_p * &right_q;
+    p += &right_p;
+    let q = &left_q * &right_q;
     (p, q)
 }
 
@@ -190,31 +53,75 @@ fn terms_needed(digits: usize) -> u32 {
     n
 }
 
-fn compute_e(digits: usize) -> String {
+struct Phases {
+    binary_split: std::time::Duration,
+    division: std::time::Duration,
+    base_conversion: std::time::Duration,
+}
+
+fn compute_e(digits: usize, phases: Option<&mut Phases>) -> String {
     let n = terms_needed(digits + 16);
+
+    let t0 = Instant::now();
     let (p, q) = binary_split(0, n);
-    let numerator = p.to_biguint() + q.to_biguint();
-    let denominator = q.to_biguint();
-    let scale = BigUint::from(10u32).pow(digits as u32);
-    let scaled = numerator * scale / denominator;
-    let mut text = scaled.to_str_radix(10);
-    if text.len() <= digits {
-        let zeros = "0".repeat(digits + 1 - text.len());
-        text = zeros + &text;
+    let split_time = t0.elapsed();
+
+    let t1 = Instant::now();
+    let mut numerator = p;
+    numerator += &q;
+    let scale = BigNat::pow10(digits);
+    numerator = &numerator * &scale;
+    let (quotient, _remainder) = numerator.div_rem(&q);
+    let division_time = t1.elapsed();
+
+    let t2 = Instant::now();
+    let mut text = quotient.to_decimal_string();
+    let conversion_time = t2.elapsed();
+
+    if let Some(p) = phases {
+        p.binary_split = split_time;
+        p.division = division_time;
+        p.base_conversion = conversion_time;
     }
-    let split = text.len() - digits;
-    format!("{}.{}", &text[..split], &text[split..])
+
+    if text.len() <= digits {
+        text = "0".repeat(digits + 1 - text.len()) + &text;
+    }
+    let split_at = text.len() - digits;
+    format!("{}.{}", &text[..split_at], &text[split_at..])
+}
+
+fn peak_memory_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest.trim().trim_end_matches("kB").trim().parse().ok();
+        }
+    }
+    None
 }
 
 fn main() -> io::Result<()> {
-    let mut args = env::args().skip(1);
-    let digits = args
-        .next()
-        .map(|value| value.parse::<usize>())
-        .transpose()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "digits must be an integer"))?
-        .unwrap_or(100);
-    let output_path = args.next();
+    let mut digits: Option<usize> = None;
+    let mut output_path: Option<String> = None;
+    let mut benchmark = false;
+    #[cfg(feature = "gmp")]
+    let mut use_gmp = false;
+
+    for arg in env::args().skip(1) {
+        match arg.as_str() {
+            "--benchmark" => benchmark = true,
+            #[cfg(feature = "gmp")]
+            "--engine=gmp" => use_gmp = true,
+            _ if digits.is_none() => {
+                digits = Some(arg.parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "digits must be an integer")
+                })?)
+            }
+            _ => output_path = Some(arg),
+        }
+    }
+    let digits = digits.unwrap_or(100);
 
     if digits == 0 {
         return Err(io::Error::new(
@@ -229,11 +136,50 @@ fn main() -> io::Result<()> {
         ));
     }
 
-    let value = compute_e(digits);
+    #[cfg(feature = "gmp")]
+    if use_gmp {
+        let total_start = Instant::now();
+        let value = gmp_engine::compute_e(digits);
+        let total_time = total_start.elapsed();
+        match output_path {
+            Some(ref path) => File::create(path)?.write_all(value.as_bytes())?,
+            None => println!("{value}"),
+        }
+        if benchmark {
+            eprintln!("--- benchmark ({digits} digits, engine=gmp) ---");
+            eprintln!("Tiempo total: {:?}", total_time);
+            if let Some(kb) = peak_memory_kb() {
+                eprintln!("Memoria pico: {kb} kB");
+            }
+        }
+        return Ok(());
+    }
+
+    let total_start = Instant::now();
+    let mut phases = Phases {
+        binary_split: std::time::Duration::ZERO,
+        division: std::time::Duration::ZERO,
+        base_conversion: std::time::Duration::ZERO,
+    };
+    let value = compute_e(digits, benchmark.then_some(&mut phases));
+    let total_time = total_start.elapsed();
+
     match output_path {
-        Some(path) => File::create(path)?.write_all(value.as_bytes())?,
+        Some(ref path) => File::create(path)?.write_all(value.as_bytes())?,
         None => println!("{value}"),
     }
+
+    if benchmark {
+        eprintln!("--- benchmark ({digits} digits) ---");
+        eprintln!("Binary Splitting:   {:?}", phases.binary_split);
+        eprintln!("División (Newton):  {:?}", phases.division);
+        eprintln!("Conversión Base 10: {:?}", phases.base_conversion);
+        eprintln!("Tiempo total:       {:?}", total_time);
+        if let Some(kb) = peak_memory_kb() {
+            eprintln!("Memoria pico:       {kb} kB");
+        }
+    }
+
     Ok(())
 }
 
@@ -241,32 +187,30 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    const KNOWN_E_100: &str = "2.7182818284590452353602874713526624977572470936999595749669676277240766303535475945713821785251664274";
+
     #[test]
-    fn multiplication_matches_small_integer_arithmetic() {
-        for left in 0..500u32 {
-            for right in 0..500u32 {
-                let actual = BigNat::from_u32(left).mul(&BigNat::from_u32(right));
-                let expected = BigUint::from(left) * BigUint::from(right);
-                assert_eq!(actual.to_biguint(), expected);
-            }
-        }
+    fn matches_known_digits_of_e_at_100() {
+        assert_eq!(compute_e(100, None), KNOWN_E_100);
     }
 
     #[test]
-    fn fft_multiplication_matches_exact_arithmetic() {
-        let mut left = BigNat::one();
-        let mut right = BigNat::one();
-        for i in 1..=400 {
-            left = left.mul_small(i);
-            right = right.mul_small(401 - i);
-        }
-        let actual = left.mul(&right).to_biguint();
-        let expected = left.to_biguint() * right.to_biguint();
-        assert_eq!(actual, expected);
+    fn matches_known_digits_of_e_at_1000() {
+        let reference = include_str!("../tests/fixtures/e_1000.txt");
+        let computed = compute_e(1000, None);
+        assert_eq!(computed, reference);
     }
 
     #[test]
-    fn binary_split_produces_digits_of_e() {
-        assert_eq!(&compute_e(20), "2.71828182845904523536");
+    fn matches_known_digits_of_e_at_100_000() {
+        let reference = include_str!("../tests/fixtures/e_100000.txt");
+        let computed = compute_e(100_000, None);
+        assert_eq!(computed, reference);
+    }
+
+    #[test]
+    fn small_precision_round_trip() {
+        assert_eq!(compute_e(1, None), "2.7");
+        assert_eq!(compute_e(20, None), "2.71828182845904523536");
     }
 }

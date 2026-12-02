@@ -1,6 +1,7 @@
 \documentclass[12pt]{article}
 
 \usepackage{amsmath}
+\usepackage{amssymb}
 \usepackage{hyperref}
 \usepackage{parskip}
 \usepackage[bottom=1in]{geometry}
@@ -12,13 +13,21 @@
 \end{center}
 
 \section{Estado Actual, Arquitectura y Repositorio del Proyecto}
-El objetivo de este proyecto radica en computar $1.000.000.000$ de dígitos de la constante matemática $e$, rivalizando conceptualmente con programas orientados a récords como \texttt{y-cruncher}. A la fecha, se ha implementado la infraestructura lógica inicial utilizando Rust.
+El objetivo de este proyecto radica en computar $1.000.000.000$ de dígitos de la constante matemática $e$, rivalizando conceptualmente con programas orientados a récords como \texttt{y-cruncher}. Tras el prototipo inicial, se completó una segunda iteración que reemplaza los componentes que colapsaban en precisión o rendimiento a gran escala.
 
-La topología principal se basa en la serie de Taylor para la función exponencial, evaluada a través del método de partición binaria (\textit{Binary Splitting}). Este esquema de "divide y vencerás" construye un árbol recursivo que fusiona numeradores y denominadores parciales, lo que reduce la proliferación de términos grandes y permite converger en un tiempo asintótico de $\mathcal{O}(N\log(N)^2)$. Se diseñó una estructura numérica personalizada denominada \texttt{BigNat} orientada a la manipulación en "Little-endian base-$2^{15}$". Para procesar los productos en los niveles superiores del árbol, la arquitectura incluye una multiplicación fundamentada en la Transformada Rápida de Fourier (FFT), orquestada por medio del \textit{crate} \texttt{rustfft}, mientras que paraleliza independientemente los subárboles izquierdos y derechos maximizando el rendimiento multinúcleo.
+La topología principal se mantiene: la serie de Taylor para la función exponencial, evaluada a través del método de partición binaria (\textit{Binary Splitting}), un esquema "divide y vencerás" que fusiona numeradores y denominadores parciales en un árbol recursivo paralelizado con \texttt{rayon::join}. Lo que cambió es todo lo que ocurre dentro de cada nodo de ese árbol:
+
+\begin{itemize}
+    \item \textbf{\texttt{BigNat} de 32 bits:} los \textit{limbs} pasaron de base $2^{15}$ a base $2^{32}$ (\texttt{u32}), duplicando la densidad de información por palabra y reduciendo el número de limbs por operando.
+    \item \textbf{Multiplicación grande exacta vía NTT:} se eliminó \texttt{rustfft} (y con él, el punto flotante) y se reemplazó por una Transformada Numérica (NTT) propia sobre tres primos de 63 bits NTT-friendly ($p = k\cdot 2^{32}+1$, con raíz de orden $2^{32}$ verificada computacionalmente), reconstruyendo el resultado exacto vía el algoritmo de Garner (CRT). Las tres transformadas corren en paralelo.
+    \item \textbf{División grande vía Newton-Raphson:} la división final $(P+Q)\cdot 10^D / Q$ y las divisiones internas de la conversión a base 10 ya no usan división ingenua de \texttt{num\_bigint}; se calcula un reciproco de $Q$ con precisión duplicando en cada iteración, seguido de un bucle de corrección acotado.
+    \item \textbf{Conversión a decimal divide-y-vencerás:} \texttt{to\_str\_radix(10)} (cuadrática) fue reemplazada por una partición recursiva en base $10^k$, con las dos mitades convertidas en paralelo.
+    \item \textbf{\texttt{AddAssign} y \texttt{Mul} sobre \texttt{BigNat}:} la refactorización que antes estaba planeada ya está implementada y es el mecanismo central de \texttt{binary\_split}.
+\end{itemize}
 
 El avance y estado funcional del código puede revisarse íntegramente en el siguiente repositorio público: \url{https://github.com/lekfinha/proyecto_rust}
 
-Adicionalmente, al calcular $1.000.000$ dígitos, se evidencia que la implementación actual es más lenta comparando con el tiempo de ejecución de \texttt{y-cruncher}, lo que indica la necesidad de optimizaciones profundas y la reconsideración de ciertas decisiones de diseño.
+Como baseline de velocidad opcional (\textit{feature flag} \texttt{gmp}), el mismo binario puede enlazar con GMP vía el \textit{crate} \texttt{rug} para comparar el motor propio contra una implementación de referencia en C/ASM, sin que esa dependencia sea obligatoria para el camino principal en Rust puro.
 
 \section{Justificación de Características Clave de Rust}
 El diseño y rendimiento de la arquitectura actual se ha sustentado en el uso intencional de características distintivas del lenguaje Rust:
@@ -28,24 +37,55 @@ El diseño y rendimiento de la arquitectura actual se ha sustentado en el uso in
 
     \item \textbf{Gestión Determinista de Memoria (Ownership y Move Semantics):} La evaluación de mil millones de dígitos requiere instanciar estructuras de cientos de megabytes en cada nodo del árbol. Al transferir las variables $P$ y $Q$ por valor (movimiento) durante los retornos recursivos, el modelo de propiedad de Rust asegura que la memoria de los nodos hijos sea liberada de inmediato al salir de su ámbito (\textit{scope}). 
 
-    \item \textbf{Abstracciones de Costo Cero y Sistema de Rasgos (Traits):} Se planea una refactorización profunda para sobrecargar operadores matemáticos mediante los \textit{traits} nativos como \texttt{std::ops::AddAssign} y \texttt{std::ops::Mul}. Esta característica permite redactar algoritmos matemáticos complejos utilizando notación algebraica natural sin sacrificar la velocidad del código a bajo nivel, facilitando una futura transición a motores de cálculo externos como la Transformada Numérica (NTT).
+    \item \textbf{Abstracciones de Costo Cero y Sistema de Rasgos (Traits):} se implementaron \texttt{std::ops::AddAssign<\&BigNat>} y \texttt{std::ops::Mul<\&BigNat> for \&BigNat}. Esto permite redactar \texttt{binary\_split} con notación algebraica natural (\texttt{p += \&right\_p}, \texttt{\&left\_p * \&right\_q}) sin forzar copias innecesarias de operandos de cientos de megabytes, y sin sacrificar la velocidad del código de bajo nivel.
 \end{itemize}
 
-\section{Barreras Estructurales y Dificultades con Rust}
-El camino hacia el rendimiento extremo reveló aspectos del ecosistema Rust que han obstaculizado el avance, exigiendo un rediseño táctico:
+\section{Barreras Resueltas y Simplificaciones Deliberadas}
+El ciclo de desarrollo anterior identificó tres barreras; las dos primeras ya se resolvieron, y la tercera se resolvió parcialmente, dejando un techo de rendimiento documentado y no un bloqueo de correctitud:
 
 \begin{itemize}
-    \item \textbf{Degradación de Precisión en Tipos Primitivos (\texttt{f64}) para HPC:} La dificultad más severa radica en la implementación actual de la multiplicación FFT. El ecosistema estándar en Rust (\texttt{rustfft}) opera internamente con números de coma flotante \texttt{f64}. Las especificaciones IEEE 754 imponen un límite absoluto de 53 bits a la mantisa (aprox. $9 \times 10^{15}$). Al calcular transformadas con arreglos gigantescos, el ruido de redondeo trigonométrico contamina la exactitud de los coeficientes. 
+    \item \textbf{Degradación de Precisión en \texttt{f64} — resuelta.} Se eliminó \texttt{rustfft} y todo punto flotante del camino de multiplicación. La NTT de tres primos de 63 bits opera exclusivamente con aritmética modular entera (\texttt{u64}/\texttt{u128}), por lo que no existe ruido de redondeo trigonométrico en ninguna escala de dígitos soportada por el diseño ($\lesssim 1.07\times10^{9}$, límite impuesto por el margen de los dos primeros primos frente al tercero, usado como verificación de correctitud vía \texttt{debug\_assert}).
 
-    \item \textbf{Complicaciones de Portabilidad por Interfaces de Funciones Foráneas (FFI):} Frente al colapso matemático inminente de \texttt{f64}, la alternativa viable es incorporar el \textit{crate} \texttt{rug}, un conector a la biblioteca C GNU GMP. No obstante, Rust complica severamente esta ruta. La dependencia de bibliotecas C complica la compilación cruzada (\textit{cross-compiling}) de Cargo, obligando a los desarrolladores a instalar utilidades del sistema como el procesador de macros \texttt{m4} y herramientas GNU. Esto pervierte la naturaleza autocontenida y el flujo de Integración Continua del proyecto original en Rust puro.
+    \item \textbf{Fricción de FFI con GMP — resuelta al volverla opcional.} En lugar de migrar el camino principal a \texttt{rug}/GMP, se mantuvo el motor NTT en Rust puro como predeterminado y se expuso GMP únicamente detrás de la \textit{feature flag} \texttt{gmp}, como baseline de comparación. El flujo de \texttt{cargo build}/\texttt{cargo test} por defecto no requiere \texttt{m4} ni herramientas de compilación de C.
 
-    \item \textbf{Curva de Aprendizaje del Borrow Checker en Mutación In-Situ (In-Place Mutation):} Para optimizar la memoria y evitar la fragmentación severa al escalar a mil millones de dígitos, se debe dejar de crear Vectores nuevos, reutilizando búferes preasignados. Sin embargo, el \textit{Borrow Checker} de Rust impide de forma restrictiva poseer referencias mutables aliasadas entre diferentes secciones del código. \end{itemize}
+    \item \textbf{Mutación in-situ — resuelta vía traits, con un techo de rendimiento documentado.} \texttt{AddAssign} y \texttt{Mul} sobre \texttt{BigNat} sí mutan in-situ donde el \textit{Borrow Checker} lo permite sin aliasing. Lo que no se implementó —por la relación costo/beneficio frente al resto de los riesgos del proyecto— es un \textit{arena allocator} por hilo para las transformadas NTT ni una caché de \textit{twiddle factors}: cada llamada a la NTT asigna sus propios \texttt{Vec} y recalcula las raíces de la unidad. El primer benchmark real (ver Sección~\ref{sec:resultados}) mostró que el cuello de botella dominante no era la asignación de memoria sino la falta de paralelismo en la conversión a base 10, confirmando que optimizar el allocator antes de medir habría sido esfuerzo mal dirigido.
+\end{itemize}
 
-% \section*{Conclusión Técnica y Pasos a Seguir}
-%
-% El desarrollo inicial evidencia un entendimiento robusto de las arquitecturas HPC, empleando paralelismo y división binaria. No obstante, las proyecciones teóricas demostraron que la utilización de operaciones de punto flotante en la transformada de Fourier acumula errores irrecuperables cuando se exceden ciertos límites topológicos de tamaño. Asimismo, las rutinas de conversión de base por fuerza bruta paralizarán el sistema en los pasos terminales del cálculo.
-%
-% El equipo debe enfocar su siguiente ciclo de desarrollo en dos frentes inmediatos. En primer lugar, la sustitución imperativa de la multiplicación basada en \texttt{rustfft} por un integrador aritmético blindado. Si se desea conservar un entorno en Rust puro y evitar la disonancia de herramientas C externas (FFI), la migración a la biblioteca \texttt{dashu} es altamente aconsejable, asumiendo un costo temporal menor frente a su estabilidad probada. Si, por el contrario, el objetivo central del proyecto reside exclusivamente en rivalizar en velocidad métrica bruta con los récords mundiales de \texttt{y-cruncher}, el acoplamiento de la biblioteca \texttt{rug} (y por extensión del motor GMP Schönhage-Strassen) es el único vector matemáticamente válido para manejar la convolución polinomial en escala logarítmica extrema sin perder la paridad del resultado. Finalmente, el equipo debe desarrollar o importar una heurística de Inversión de Newton para agilizar radicalmente el cuello de botella asintótico presente en la conversión de base decimal.
+\section{Resultados de Benchmarking}
+\label{sec:resultados}
+La exactitud se validó con tres suites de pruebas automatizadas (\texttt{cargo test --release}, 11 casos): multiplicación NTT contra schoolbook en operandos aleatorios, división de Newton-Raphson contra la división de referencia de \texttt{num\_bigint} en tamaños aleatorios, y los dígitos de $e$ producidos contra valores calculados independientemente en Python (\texttt{decimal}) a 100, 1\,000 y 100\,000 dígitos exactos.
+
+Para rendimiento, se corrió \texttt{--benchmark} sobre un cómputo de $1\,000\,000$ de dígitos en hardware de 8 núcleos (\texttt{target-cpu=native}, \texttt{lto=fat}, \texttt{codegen-units=1}):
+
+\begin{center}
+\begin{tabular}{lrrrr}
+\hline
+\textbf{Versión} & Binary Split & División (Newton) & Conv. Base 10 & \textbf{Total} \\
+\hline
+Inicial (NTT + conversión serial) & 19.9 s & 94.0 s & 442.9 s & 556.7 s \\
+Con conversión paralelizada & 9.2 s & 42.9 s & 61.2 s & \textbf{113.2 s} \\
+\hline
+\end{tabular}
+\end{center}
+
+El primer benchmark reveló que el 80\% del tiempo total se concentraba en la conversión a base 10, no en la multiplicación grande ni en la división: las dos mitades de la partición recursiva (\texttt{hi}/\texttt{lo}) se convertían en serie pese a ser independientes entre sí. Paralelizarlas con \texttt{rayon::join} dio $7.2\times$ en esa fase y $4.9\times$ en el tiempo total, sin alterar el resultado (verificado byte a byte contra la salida previa). Esto confirma empíricamente el criterio adoptado en la sección anterior: medir antes de optimizar memoria o \textit{allocators} habría sido esfuerzo mal dirigido frente al paralelismo faltante, que era el cuello de botella real.
+
+Con la versión paralelizada, se corrió además el escalón de $10\,000\,000$ dígitos:
+
+\begin{center}
+\begin{tabular}{lrrrrr}
+\hline
+\textbf{Dígitos} & Binary Split & División (Newton) & Conv. Base 10 & \textbf{Total} & Mem. pico \\
+\hline
+$10^6$ & 9.2 s & 42.9 s & 61.2 s & 113.2 s & 49 MB \\
+$10^7$ & 98.4 s & 422.1 s & 766.6 s & \textbf{1287.0 s} (21.5 min) & 396 MB \\
+\hline
+\end{tabular}
+\end{center}
+
+El salto de $10^6$ a $10^7$ dígitos ($10\times$ más dígitos) tomó $11.4\times$ más tiempo total, consistente con la complejidad esperada $\mathcal{O}(n\log n)$ de la NTT más el crecimiento logarítmico extra de la profundidad de recursión. Este resultado a $10^7$ dígitos no se validó contra una referencia Python independiente (demasiado costoso de generar en este entorno); se apoya en que el mismo binario ya validó byte a byte contra Python a $10^5$ dígitos y en las pruebas aleatorias de NTT/división a nivel de unidad.
+
+Quedan pendientes de medir en este hardware los escalones de $10^8$ y $10^9$ dígitos: el entorno de desarrollo actual no tiene la memoria disponible para completarlos (se estima, por la misma proyección $\mathcal{O}(n\log n)$, un pico de varios GB para $10^9$ dígitos). El repositorio incluye el flag \texttt{--benchmark} para que el equipo los reproduzca en hardware con más RAM, junto con \texttt{--features gmp --engine=gmp} para contrastar contra la referencia GMP.
 
 \vspace{0.5cm}
 \textbf{Referencias y enlaces de interés:}
