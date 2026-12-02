@@ -1,4 +1,25 @@
-# e Computation Cascade: Malachite vs. y-cruncher
+# e Computation Cascade: Timing vs. y-cruncher, Allocations and Multiplication
+
+This report collects four experiments from the Malachite version, measured at
+two revisions:
+
+| Section | Question | Code measured |
+|---|---|---|
+| [Results](#results) | How fast is it from 1K to 100M digits, serial and parallel, compared with y-cruncher? | `75bb6fb` |
+| [Rust heap allocation benchmark](#rust-heap-allocation-benchmark) | How many allocations, how many bytes, and in which operation? | `75bb6fb` (leaves still allocating) |
+| [Buffer-reuse experiment](#buffer-reuse-experiment) | Does updating leaf values in place help? | `b9886c7` |
+| [Isolated multiplication microbenchmark](#isolated-multiplication-microbenchmark) | How does Malachite's multiplication compare with `num-bigint`? | `b9886c7` |
+
+`b9886c7` introduced in-place leaf updates and made them the default, so the
+allocation counts in the second and third sections differ (39.7M against 8.35M
+events at 100M digits) for that reason.
+
+> **Byte counts in this report use an older definition** that added each
+> reallocation's full new size instead of its growth, overstating heap traffic
+> by up to 37% at 100M digits. Corrected figures, including for the
+> buffer-reuse experiment, are in
+> [`BENCHMARKS-E-ALLOCATION-AND-TUNING.md`](BENCHMARKS-E-ALLOCATION-AND-TUNING.md).
+> Event counts and peak heap growth are unaffected.
 
 ## Summary
 
@@ -32,8 +53,10 @@ coarse: the three reported 1,000-digit runs rounded to 0.000 seconds, and the
 
 ## Experiment setup
 
-- **Code under test:** current repository revision `75bb6fb`
-  (`Fix threaded browser build and output`), optimized native release build.
+- **Code under test:** revision `75bb6fb` (`Fix threaded browser build and
+  output`) for the timing cascade and the allocation profile; `b9886c7`
+  (`isolated multiplication benchmark`) for the buffer-reuse experiment and the
+  multiplication microbenchmark. Optimized native release builds.
 - **Rust backend:** Malachite 0.14 `Natural`, binary splitting, with either
   serial recursion or Rayon `join`; Rayon used the six available CPU threads.
 - **Hardware:** AMD Ryzen 5 4500U, 6 physical/logical cores; Linux
@@ -66,19 +89,16 @@ cargo build --release --features allocation-stats
 target/release/e_computation bench-alloc <digits> parallel
 ```
 
-Each run passed the known-prefix check. Allocation counts and requested bytes
-include allocations and reallocations; requested bytes are cumulative traffic,
-not peak memory. Peak heap growth is peak live heap minus the starting live
-heap.
+This code (`75bb6fb`) still created a new number at every leaf step; in-place
+leaf updates came later in `b9886c7`. Each run passed the known-prefix check.
+Allocation counts and requested bytes include allocations and reallocations;
+requested bytes are cumulative traffic, not peak memory, and use the old
+definition (see the note at the top). Peak heap growth is peak live heap minus
+the starting live heap. The instrumented elapsed times are single-run
+measurements and are not directly comparable to the uninstrumented timing
+medians above.
 
-> **Note:** the requested bytes in this report use the earlier definition,
-> which added each reallocation's full new size rather than its growth. That
-> overstates traffic by up to 37% at 100M digits. See
-> `BENCHMARKS-E-ALLOCATION-AND-TUNING.md` for corrected figures. Event counts
-> and peak heap growth are unaffected. The instrumented elapsed times are single-run measurements and are not
-directly comparable to the uninstrumented timing medians above.
-
-| Decimal digits | Elapsed (ms) | Allocation events | Requested bytes | Peak heap growth (bytes) |
+| Decimal digits | Elapsed (ms) | Allocation events | Requested bytes (old definition) | Peak heap growth (bytes) |
 |---:|---:|---:|---:|---:|
 | 1,000 | 0.788 | 802 | 73,132 | 42,555 |
 | 10,000 | 1.839 | 6,086 | 663,060 | 123,512 |
@@ -87,7 +107,7 @@ directly comparable to the uninstrumented timing medians above.
 | 10,000,000 | 2,007.791 | 4,182,917 | 3,476,277,292 | 125,693,480 |
 | 100,000,000 | 24,303.014 | 39,681,861 | 45,020,863,036 | 1,189,381,472 |
 
-Requested bytes by allocation scope:
+Requested bytes (old definition) by allocation scope:
 
 | Decimal digits | Unscoped runtime | Binary-split leaf arithmetic | Recursive merge arithmetic | Final arithmetic | Decimal formatting |
 |---:|---:|---:|---:|---:|---:|
@@ -104,8 +124,9 @@ Malachite. Unscoped runtime includes allocations such as Rayon/runtime setup.
 
 ### Buffer-reuse experiment
 
-The current leaf calculation can update its `Natural` accumulators in place
-when multiplying by a small term and adding one. To estimate the effect, the
+Measured at `b9886c7`, which added this option. The leaf calculation can
+update its `Natural` accumulators in place when multiplying by a small term and
+adding one. To estimate the effect, the
 `bench-memory` command compared that path against the previous allocating leaf
 updates, with all other computation and parallel settings held constant. Both
 paths produced identical output.
@@ -115,7 +136,7 @@ Release timing used the uninstrumented build and the median of five runs at
 were collected separately with `allocation-stats`; the figures below are per
 computation (one measured run at 100K, 10M, and 100M; three at 1M).
 
-| Decimal digits | Allocating median (ms) | Buffer reuse median (ms) | Time change | Allocating events | Reuse events | Allocating requested bytes | Reuse requested bytes | Peak growth (both) |
+| Decimal digits | Allocating median (ms) | Buffer reuse median (ms) | Time change | Allocating events | Reuse events | Allocating requested bytes (old def.) | Reuse requested bytes (old def.) | Peak growth (both) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 100,000 | 9.053 | 9.158 | +1.16% | 52,913 | 11,344 | 9,884,068 | 8,627,732 | 729,992 |
 | 1,000,000 | 128.297 | 124.868 | -2.67% | 466,322 | 91,807 | 234,195,500 | 220,271,828 | 12,985,912 |
@@ -123,7 +144,7 @@ computation (one measured run at 100K, 10M, and 100M; three at 1M).
 | 100,000,000 | 22,519.317 | 22,220.137 | -1.33% | 39,681,781 | 8,352,179 | 45,020,814,852 | 43,283,038,948 | 1,189,334,168 |
 
 In-place leaf updates reduce allocation events by about 78–80%, but requested
-bytes fall by only about 4–13%, and peak heap growth is unchanged. The
+bytes fall by only about 4–13% (4–12.5% with the corrected definition), and peak heap growth is unchanged. The
 uninstrumented runtime change is small (from 1.16% slower to 2.67% faster), so
 these measurements do not show a substantial overall speedup. This experiment
 reuses buffers for small leaf arithmetic; it does not supply reusable scratch
@@ -131,12 +152,12 @@ buffers to Malachite's large multiplication implementation.
 
 ### Isolated multiplication microbenchmark
 
-To compare multiplication backends without binary splitting, operand parsing,
-or decimal formatting in the timed interval, the benchmark multiplied the same
-deterministic operands with Malachite and `num-bigint`. Each result was checked
-for equality outside the timed interval. The table shows the median of seven
-runs; operands and result allocation/deallocation are included in each
-multiplication measurement.
+Measured at `b9886c7`. To compare multiplication backends without binary
+splitting, operand parsing, or decimal formatting in the timed interval, the
+benchmark multiplied the same deterministic operands with Malachite and
+`num-bigint`. Operands were created before timing, and each result was checked
+for equality after it. Each timed multiplication includes allocating and
+freeing its result. The table shows the median of seven runs.
 
 | Operand digits | Malachite (ns/multiplication) | `num-bigint` (ns/multiplication) | `num-bigint` / Malachite |
 |---:|---:|---:|---:|
@@ -178,7 +199,9 @@ y-cruncher's spot check reported success through the requested precision for
 10K and larger runs. The 1K run reported “Good through 100”. Rust's benchmark
 checked its known prefix and consistency between serial and parallel results;
 this experiment did not compare every Rust digit directly against every
-y-cruncher digit.
+y-cruncher digit. A later check (at `d99fc078`) found the Rust 1,000,000-digit
+output byte-for-byte identical to y-cruncher's digit file; see "Verifying the
+digits" in the README.
 
 ## Interpretation and caveats
 

@@ -20,9 +20,9 @@
 
 ## Setup
 
-- **Code:** the working copy after the module split, which adds the
-  `--leaf-terms` / `--parallel-cutoff` flags and the corrected allocation
-  counters.
+- **Code:** revision `d99fc078` (`Split lib.rs into modules, …`), which adds
+  the `--leaf-terms` / `--parallel-cutoff` flags and the corrected allocation
+  counters. The buffer-reuse rerun used the same code.
 - **Machine:** AMD Ryzen 5 4500U, 6 cores, 7 GB RAM; Linux x86_64.
 - **Allocation:** `cargo build --release --features allocation-stats`, then
   `bench-alloc <digits> parallel` once per size (one instrumented run, no

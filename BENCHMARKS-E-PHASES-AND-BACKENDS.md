@@ -3,8 +3,8 @@
 ## Summary
 
 - **Decimal conversion dominates.** Turning the final binary integer into a
-  decimal string takes **42–58%** of the total time at every size from 1M to
-  100M digits. At 100M digits with Rayon, it took 12.5 s of 21.6 s.
+  decimal string takes **38–58%** of the total time at every size from 1M to
+  100M digits, for both backends. At 100M digits with Rayon, it took 12.5 s of 21.6 s.
 - **Most of the run is single-threaded.** Only binary splitting is
   parallelized. Everything after it (the final division, scale multiplication,
   and decimal conversion) ran on one thread and was **80%** of the parallel
@@ -27,9 +27,9 @@
 
 ## Experiment setup
 
-- **Code under test:** the working copy on top of `b9886c7` (`isolated
-  multiplication benchmark`), adding the `bench-phases` and `bench-backends`
-  commands and an optional `gmp` backend. The Malachite computation performs
+- **Code under test:** revision `12ed703c` (`Add phase profiling and GMP
+  backend comparison`), which adds the `bench-phases` and `bench-backends`
+  commands and an optional `gmp` backend on top of `b9886c7`. The Malachite computation performs
   the same operations as before; it is now generic over the backend.
 - **Build:** `cargo build --release --features gmp`, without
   `allocation-stats`.
@@ -126,6 +126,9 @@ Each level costs roughly the same total work, but the top levels have only 1,
 2, or 4 merges, so at most that many threads can help, and each merge is one
 single-threaded library multiplication. Summing the slowest merge per depth
 gives 2.28 s, a lower bound on the merge critical path in the parallel run.
+The critical path is the longest chain of merges that must run one after
+another: a merge can only start after both merges below it finish, so no
+number of threads can make binary splitting faster than that chain.
 
 ## Thread scaling (10M digits, Malachite)
 

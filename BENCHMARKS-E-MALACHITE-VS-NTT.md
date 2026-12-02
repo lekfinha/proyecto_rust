@@ -12,6 +12,13 @@ requires a transform longer than its configured maximum of 8,388,608 elements.
 The same fixed limit makes 100 million digits unsupported, so no NTT timing is
 reported for those sizes.
 
+The NTT results are exact. A later check compared the NTT output of this
+revision (`b352796`) and of the newer binary-limb revision (`07c5638`) with
+y-cruncher's digit file at 1K, 100K, 400K and 1M digits, and every digit
+matched. NTT arithmetic is modular integer arithmetic, so unlike the
+project's first floating-point FFT (see `benchmark-data/fft-v1/README.md`) it
+has no rounding error.
+
 ## Serial results
 
 All values are median seconds from three timed runs. “Unsupported” means no
@@ -44,7 +51,11 @@ individual NTT transforms remain single-threaded.
 
 - **Code under test:** the `ntt-multiplication-benchmark` revision
   `b352796` (`Add NTT multiplication benchmark and e backend`), exported to a
-  temporary directory. This is not the current checkout revision.
+  temporary directory. This is not the current checkout revision. The
+  `ntt-multiplication-benchmark` bookmark has since moved to `07c5638` (`Use
+  binary limbs for NTT multiplication`), which replaces the decimal-digit
+  conversion described below with binary limbs; that revision has not been
+  benchmarked.
 - **Comparison:** both backends use that same source revision and
   binary-splitting computation, measured with serial and Rayon-parallel
   recursion. This isolates the multiplication backend rather than comparing
