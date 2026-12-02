@@ -1,0 +1,9 @@
+# leaf_terms=32,parallel_cutoff=256,rayon_threads=6,allocation_stats=true
+digits=1000,mode=parallel,elapsed_ms=0.160,alloc_events=87,realloc_events=34,alloc_bytes=19098,realloc_growth_bytes=1474,requested_bytes=20572,legacy_requested_bytes=22748,starting_live_bytes=33675,peak_live_bytes=43428,peak_growth_bytes=9753
+category,events,requested_bytes
+unscoped_runtime,2,3824
+binary_split_leaf_arithmetic,62,992
+recursive_merge_arithmetic,32,3976
+final_arithmetic,7,3800
+decimal_formatting,18,7980
+# Malachite arithmetic is scoped by operation; unscoped_runtime includes Rayon/runtime allocations

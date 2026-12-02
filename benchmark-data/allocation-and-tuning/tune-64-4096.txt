@@ -1,0 +1,6 @@
+# leaf_terms=64,parallel_cutoff=4096,rayon_threads=6,allocation_stats=false
+digits,repetition,mode,elapsed_ms
+10000000,1,parallel,1569.403
+10000000,2,parallel,1577.376
+10000000,3,parallel,1561.281
+# median compute time for 10000000 digits: 1569.403 ms

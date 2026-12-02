@@ -1,5 +1,18 @@
 # proyecto_rust
 
+## Code layout
+
+| File | Contents |
+|---|---|
+| `src/compute.rs` | Binary splitting, final arithmetic, `ComputeOptions`, phase and tree profiling |
+| `src/backend.rs` | The `Backend` trait with Malachite and optional GMP implementations |
+| `src/bench.rs` | Benchmark commands and the shared harness (warm-up, timing, validation, medians) |
+| `src/alloc_stats.rs` | Optional counting allocator and allocation scopes |
+| `src/cli.rs` | Argument parsing, tuning flags, command dispatch |
+| `src/lib.rs` | Module list and the WebAssembly export |
+| `benches/multiplication.rs` | Isolated Malachite vs. `num-bigint` multiplication |
+| `web/` | Browser demo |
+
 ## Computation and benchmarking
 
 The binary-splitting computation uses Malachite's arbitrary-precision
@@ -53,8 +66,7 @@ Arguments are decimal digits, repetitions, and `serial|parallel`. Timings
 include binary splitting and decimal conversion, but exclude printing and
 validation.
 
-For allocation event counts and requested bytes, build with the optional
-counting allocator:
+For allocation data, build with the optional counting allocator:
 
 ```sh
 cargo build --release --features allocation-stats
@@ -62,8 +74,18 @@ target/release/e_computation bench-e 50000 7
 ```
 
 The counting allocator adds overhead, so use an ordinary release build for
-timing comparisons and the instrumented build for allocation data. The
-single-configuration `bench` command also reports starting and peak live heap.
+timing comparisons and the instrumented build for allocation data. With it,
+`bench`, `bench-e`, `bench-memory` and `bench-backends` add these columns to
+each repetition:
+
+| Column | Meaning |
+|---|---|
+| `alloc_events` | Fresh heap allocations |
+| `realloc_events` | Resizes of an existing block |
+| `requested_bytes` | New heap memory requested: fresh allocation sizes plus the growth of each reallocation (a shrink adds nothing) |
+| `legacy_requested_bytes` | The definition used by the earlier reports, which added each reallocation's *full* new size; kept so older reports can be compared |
+| `peak_live_bytes` | Most bytes live at once during the run |
+| `peak_growth_bytes` | `peak_live_bytes` minus the live bytes when the run started |
 
 For allocation attribution by operation, run one instrumented computation:
 
@@ -73,11 +95,13 @@ target/release/e_computation bench-alloc 1000000 parallel
 
 The report separates leaf arithmetic, recursive merge arithmetic, final
 arithmetic, decimal formatting, and unscoped runtime allocations (including
-Rayon). Arithmetic categories count allocations made while calling Malachite
+Rayon). There is no warm-up, so one-time runtime setup appears as unscoped.
+Arithmetic categories count allocations made while calling Malachite
 operations at those sites; they do not provide stack traces inside Malachite.
-Requested bytes are cumulative allocation traffic, while peak live bytes are
-the maximum simultaneous process allocations observed by the counting
-allocator.
+Category events include reallocations, and category bytes use the
+`requested_bytes` definition. Requested bytes are cumulative allocation
+traffic, while peak live bytes are the maximum simultaneous process
+allocations observed by the counting allocator.
 
 To compare the original allocating binary-split leaf updates with in-place
 buffer reuse, run:
@@ -90,9 +114,26 @@ The current implementation uses Malachite's in-place scalar multiplication and
 addition in the binary-split leaves. `bench-memory` runs both the allocating
 baseline and this buffer-reuse path, verifies that their results match, and
 reports median release timings. With `allocation-stats` enabled, it also
-reports allocation events, requested bytes, and peak heap growth for each
-repetition. This reuse is limited to leaf arithmetic; Malachite still manages
+reports the allocation columns above for each repetition. This reuse is limited to leaf arithmetic; Malachite still manages
 the storage and scratch allocations for large multiplications.
+
+### Tuning parameters
+
+Two parameters control the shape of the binary-splitting tree. Every command
+accepts them anywhere on the command line:
+
+| Flag | Default | Meaning |
+|---|---:|---|
+| `--leaf-terms <n>` | 32 | Ranges of at most `n` terms are summed directly instead of split further |
+| `--parallel-cutoff <n>` | 256 | Only ranges of at least `n` terms are split in parallel with `rayon::join` |
+
+```sh
+target/release/e_computation bench 10000000 3 parallel --leaf-terms 64 --parallel-cutoff 1024
+```
+
+Neither changes the result. Every benchmark prints the active values, the
+Rayon thread count and whether allocation counting is on in a leading `#`
+line. `RAYON_NUM_THREADS` sets the thread count. `--help` lists all commands.
 
 ### Phase timing
 

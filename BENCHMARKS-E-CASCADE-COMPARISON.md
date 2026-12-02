@@ -69,7 +69,13 @@ target/release/e_computation bench-alloc <digits> parallel
 Each run passed the known-prefix check. Allocation counts and requested bytes
 include allocations and reallocations; requested bytes are cumulative traffic,
 not peak memory. Peak heap growth is peak live heap minus the starting live
-heap. The instrumented elapsed times are single-run measurements and are not
+heap.
+
+> **Note:** the requested bytes in this report use the earlier definition,
+> which added each reallocation's full new size rather than its growth. That
+> overstates traffic by up to 37% at 100M digits. See
+> `BENCHMARKS-E-ALLOCATION-AND-TUNING.md` for corrected figures. Event counts
+> and peak heap growth are unaffected. The instrumented elapsed times are single-run measurements and are not
 directly comparable to the uninstrumented timing medians above.
 
 | Decimal digits | Elapsed (ms) | Allocation events | Requested bytes | Peak heap growth (bytes) |
