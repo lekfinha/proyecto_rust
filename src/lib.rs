@@ -1,5 +1,6 @@
 use malachite::Natural;
 use malachite::base::num::arithmetic::traits::Pow;
+use malachite::base::num::logic::traits::SignificantBits;
 #[cfg(test)]
 use num_bigint::BigUint;
 use rayon::join;
@@ -12,6 +13,7 @@ use std::env;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 #[cfg(feature = "allocation-stats")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -241,21 +243,79 @@ const DEFAULT_OPTIONS: ComputeOptions = ComputeOptions {
     reuse_leaf_buffers: true,
 };
 
+/// Arbitrary-precision natural-number operations used by the computation.
+///
+/// Every backend runs the same binary-splitting and final-arithmetic code, so a
+/// timing difference between backends is a difference in the arithmetic
+/// library (multiplication, division, and decimal conversion), not in the
+/// algorithm that drives it.
+trait Backend: Sized + Send {
+    fn zero() -> Self;
+    fn one() -> Self;
+    fn add_assign(&mut self, other: &Self);
+    fn mul_small(&self, factor: u32) -> Self;
+    fn mul_small_assign(&mut self, factor: u32);
+    fn add_one_assign(&mut self);
+    fn mul(&self, other: &Self) -> Self;
+    fn add(&self, other: &Self) -> Self;
+    fn pow10(exponent: u64) -> Self;
+    fn into_mul(self, other: Self) -> Self;
+    fn into_div(self, other: Self) -> Self;
+    fn to_decimal(&self) -> String;
+    fn bits(&self) -> u64;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BackendKind {
+    Malachite,
+    #[cfg(feature = "gmp")]
+    Gmp,
+}
+
+impl BackendKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Malachite => "malachite",
+            #[cfg(feature = "gmp")]
+            Self::Gmp => "gmp",
+        }
+    }
+
+    fn available() -> &'static [BackendKind] {
+        &[
+            Self::Malachite,
+            #[cfg(feature = "gmp")]
+            Self::Gmp,
+        ]
+    }
+
+    fn parse(value: &str) -> io::Result<Self> {
+        match value {
+            "malachite" => Ok(Self::Malachite),
+            #[cfg(feature = "gmp")]
+            "gmp" => Ok(Self::Gmp),
+            #[cfg(not(feature = "gmp"))]
+            "gmp" => Err(io::Error::other(
+                "the gmp backend requires a build with --features gmp",
+            )),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "backend must be malachite or gmp",
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct BigNat(Natural);
 
-impl BigNat {
+impl Backend for BigNat {
     fn zero() -> Self {
         Self(Natural::from(0u32))
     }
 
     fn one() -> Self {
         Self(Natural::from(1u32))
-    }
-
-    #[cfg(test)]
-    fn from_u32(value: u32) -> Self {
-        Self(Natural::from(value))
     }
 
     fn add_assign(&mut self, other: &Self) {
@@ -278,7 +338,37 @@ impl BigNat {
         Self(&self.0 * &other.0)
     }
 
-    #[cfg(test)]
+    fn add(&self, other: &Self) -> Self {
+        Self(&self.0 + &other.0)
+    }
+
+    fn pow10(exponent: u64) -> Self {
+        Self(Natural::from(10u32).pow(exponent))
+    }
+
+    fn into_mul(self, other: Self) -> Self {
+        Self(self.0 * other.0)
+    }
+
+    fn into_div(self, other: Self) -> Self {
+        Self(self.0 / other.0)
+    }
+
+    fn to_decimal(&self) -> String {
+        self.0.to_string()
+    }
+
+    fn bits(&self) -> u64 {
+        self.0.significant_bits()
+    }
+}
+
+#[cfg(test)]
+impl BigNat {
+    fn from_u32(value: u32) -> Self {
+        Self(Natural::from(value))
+    }
+
     fn to_biguint(&self) -> BigUint {
         self.0
             .to_string()
@@ -287,11 +377,148 @@ impl BigNat {
     }
 }
 
-fn binary_split(a: u32, b: u32, options: ComputeOptions) -> (BigNat, BigNat) {
+/// GMP through the `rug` bindings. Allocations made by GMP go through the C
+/// allocator, so the Rust counting allocator does not see them.
+#[cfg(feature = "gmp")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GmpNat(rug::Integer);
+
+#[cfg(feature = "gmp")]
+impl Backend for GmpNat {
+    fn zero() -> Self {
+        Self(rug::Integer::new())
+    }
+
+    fn one() -> Self {
+        Self(rug::Integer::from(1u32))
+    }
+
+    fn add_assign(&mut self, other: &Self) {
+        self.0 += &other.0;
+    }
+
+    fn mul_small(&self, factor: u32) -> Self {
+        Self(rug::Integer::from(&self.0 * factor))
+    }
+
+    fn mul_small_assign(&mut self, factor: u32) {
+        self.0 *= factor;
+    }
+
+    fn add_one_assign(&mut self) {
+        self.0 += 1u32;
+    }
+
+    fn mul(&self, other: &Self) -> Self {
+        Self(rug::Integer::from(&self.0 * &other.0))
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        Self(rug::Integer::from(&self.0 + &other.0))
+    }
+
+    fn pow10(exponent: u64) -> Self {
+        let exponent = u32::try_from(exponent).expect("GMP power exponent fits in u32");
+        Self(rug::Integer::from(rug::Integer::u_pow_u(10, exponent)))
+    }
+
+    fn into_mul(self, other: Self) -> Self {
+        Self(self.0 * other.0)
+    }
+
+    fn into_div(self, other: Self) -> Self {
+        // Both operands are positive, so truncating division equals floor division.
+        Self(self.0 / other.0)
+    }
+
+    fn to_decimal(&self) -> String {
+        self.0.to_string()
+    }
+
+    fn bits(&self) -> u64 {
+        u64::from(self.0.significant_bits())
+    }
+}
+
+/// Maximum recursion depth tracked by [`SplitProfile`]. The tree for 10^9
+/// digits is about 22 levels deep.
+const PROFILE_DEPTHS: usize = 64;
+
+/// Per-depth timing of the binary-splitting tree. Times are summed over all
+/// nodes at a depth, so with Rayon they are CPU time rather than wall time;
+/// `max_ns` is the slowest single node at that depth.
+struct SplitProfile {
+    leaf_count: AtomicU64,
+    leaf_ns: AtomicU64,
+    merge_count: [AtomicU64; PROFILE_DEPTHS],
+    merge_ns: [AtomicU64; PROFILE_DEPTHS],
+    merge_max_ns: [AtomicU64; PROFILE_DEPTHS],
+    merge_max_bits: [AtomicU64; PROFILE_DEPTHS],
+}
+
+impl SplitProfile {
+    fn new() -> Self {
+        Self {
+            leaf_count: AtomicU64::new(0),
+            leaf_ns: AtomicU64::new(0),
+            merge_count: [const { AtomicU64::new(0) }; PROFILE_DEPTHS],
+            merge_ns: [const { AtomicU64::new(0) }; PROFILE_DEPTHS],
+            merge_max_ns: [const { AtomicU64::new(0) }; PROFILE_DEPTHS],
+            merge_max_bits: [const { AtomicU64::new(0) }; PROFILE_DEPTHS],
+        }
+    }
+
+    fn record_leaf(&self, elapsed_ns: u64) {
+        self.leaf_count.fetch_add(1, AtomicOrdering::Relaxed);
+        self.leaf_ns.fetch_add(elapsed_ns, AtomicOrdering::Relaxed);
+    }
+
+    fn record_merge(&self, depth: usize, elapsed_ns: u64, result_bits: u64) {
+        let depth = depth.min(PROFILE_DEPTHS - 1);
+        self.merge_count[depth].fetch_add(1, AtomicOrdering::Relaxed);
+        self.merge_ns[depth].fetch_add(elapsed_ns, AtomicOrdering::Relaxed);
+        self.merge_max_ns[depth].fetch_max(elapsed_ns, AtomicOrdering::Relaxed);
+        self.merge_max_bits[depth].fetch_max(result_bits, AtomicOrdering::Relaxed);
+    }
+
+    fn depth_rows(&self) -> Vec<DepthRow> {
+        (0..PROFILE_DEPTHS)
+            .map(|depth| DepthRow {
+                depth,
+                merges: self.merge_count[depth].load(AtomicOrdering::Relaxed),
+                total_ns: self.merge_ns[depth].load(AtomicOrdering::Relaxed),
+                max_ns: self.merge_max_ns[depth].load(AtomicOrdering::Relaxed),
+                max_bits: self.merge_max_bits[depth].load(AtomicOrdering::Relaxed),
+            })
+            .take_while(|row| row.merges > 0)
+            .collect()
+    }
+}
+
+struct DepthRow {
+    depth: usize,
+    merges: u64,
+    total_ns: u64,
+    max_ns: u64,
+    max_bits: u64,
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn binary_split<N: Backend>(
+    a: u32,
+    b: u32,
+    options: ComputeOptions,
+    depth: usize,
+    profile: Option<&SplitProfile>,
+) -> (N, N) {
     if b - a <= LEAF_TERMS {
+        let start = profile.map(|_| Instant::now());
         let _allocation_scope = AllocationScope::new(AllocationCategory::BinarySplitLeaf);
-        let mut p = BigNat::zero();
-        let mut q = BigNat::one();
+        let mut p = N::zero();
+        let mut q = N::one();
         for k in (a + 1)..=b {
             if options.reuse_leaf_buffers {
                 p.mul_small_assign(k);
@@ -299,9 +526,12 @@ fn binary_split(a: u32, b: u32, options: ComputeOptions) -> (BigNat, BigNat) {
                 q.mul_small_assign(k);
             } else {
                 p = p.mul_small(k);
-                p.add_assign(&BigNat::one());
+                p.add_assign(&N::one());
                 q = q.mul_small(k);
             }
+        }
+        if let (Some(profile), Some(start)) = (profile, start) {
+            profile.record_leaf(elapsed_ns(start));
         }
         return (p, q);
     }
@@ -309,20 +539,24 @@ fn binary_split(a: u32, b: u32, options: ComputeOptions) -> (BigNat, BigNat) {
     let middle = (a + b) / 2;
     let ((left_p, left_q), (right_p, right_q)) = if options.parallel && b - a >= PARALLEL_CUTOFF {
         join(
-            || binary_split(a, middle, options),
-            || binary_split(middle, b, options),
+            || binary_split::<N>(a, middle, options, depth + 1, profile),
+            || binary_split::<N>(middle, b, options, depth + 1, profile),
         )
     } else {
         (
-            binary_split(a, middle, options),
-            binary_split(middle, b, options),
+            binary_split::<N>(a, middle, options, depth + 1, profile),
+            binary_split::<N>(middle, b, options, depth + 1, profile),
         )
     };
 
+    let start = profile.map(|_| Instant::now());
     let _allocation_scope = AllocationScope::new(AllocationCategory::BinarySplitMerge);
     let mut p = left_p.mul(&right_q);
     p.add_assign(&right_p);
     let q = left_q.mul(&right_q);
+    if let (Some(profile), Some(start)) = (profile, start) {
+        profile.record_merge(depth, elapsed_ns(start), q.bits());
+    }
     (p, q)
 }
 
@@ -355,23 +589,108 @@ pub fn compute_e_browser(digits: u32) -> Result<String, JsValue> {
 }
 
 fn compute_e_with_options(digits: usize, options: ComputeOptions) -> String {
+    compute_e_generic::<BigNat>(digits, options, None).0
+}
+
+fn compute_e_with_backend(
+    digits: usize,
+    options: ComputeOptions,
+    backend: BackendKind,
+    profile: Option<&SplitProfile>,
+) -> (String, PhaseTimes) {
+    match backend {
+        BackendKind::Malachite => compute_e_generic::<BigNat>(digits, options, profile),
+        #[cfg(feature = "gmp")]
+        BackendKind::Gmp => compute_e_generic::<GmpNat>(digits, options, profile),
+    }
+}
+
+/// Wall-clock time of each phase of one computation, in nanoseconds.
+#[derive(Clone, Copy, Default)]
+struct PhaseTimes {
+    binary_split: u64,
+    add: u64,
+    pow10: u64,
+    multiply_scale: u64,
+    divide: u64,
+    to_decimal: u64,
+    assemble: u64,
+}
+
+const PHASE_NAMES: [&str; 7] = [
+    "binary_split",
+    "final_add",
+    "final_pow10",
+    "final_multiply_scale",
+    "final_divide",
+    "decimal_conversion",
+    "string_assembly",
+];
+
+impl PhaseTimes {
+    fn values(&self) -> [u64; 7] {
+        [
+            self.binary_split,
+            self.add,
+            self.pow10,
+            self.multiply_scale,
+            self.divide,
+            self.to_decimal,
+            self.assemble,
+        ]
+    }
+
+    fn total(&self) -> u64 {
+        self.values().iter().sum()
+    }
+}
+
+fn compute_e_generic<N: Backend>(
+    digits: usize,
+    options: ComputeOptions,
+    profile: Option<&SplitProfile>,
+) -> (String, PhaseTimes) {
+    let mut phases = PhaseTimes::default();
     let n = terms_needed(digits + 16);
-    let (p, q) = binary_split(0, n, options);
+
+    let start = Instant::now();
+    let (p, q) = binary_split::<N>(0, n, options, 0, profile);
+    phases.binary_split = elapsed_ns(start);
+
     let scaled = {
         let _allocation_scope = AllocationScope::new(AllocationCategory::FinalArithmetic);
-        let numerator = &p.0 + &q.0;
-        let denominator = q.0;
-        let scale = Natural::from(10u32).pow(digits as u64);
-        numerator * scale / denominator
+        let start = Instant::now();
+        let numerator = p.add(&q);
+        phases.add = elapsed_ns(start);
+
+        let start = Instant::now();
+        let scale = N::pow10(digits as u64);
+        phases.pow10 = elapsed_ns(start);
+
+        let start = Instant::now();
+        let scaled_numerator = numerator.into_mul(scale);
+        phases.multiply_scale = elapsed_ns(start);
+
+        let start = Instant::now();
+        let quotient = scaled_numerator.into_div(q);
+        phases.divide = elapsed_ns(start);
+        quotient
     };
+
     let _allocation_scope = AllocationScope::new(AllocationCategory::Formatting);
-    let mut text = scaled.to_string();
+    let start = Instant::now();
+    let mut text = scaled.to_decimal();
+    phases.to_decimal = elapsed_ns(start);
+
+    let start = Instant::now();
     if text.len() <= digits {
         let zeros = "0".repeat(digits + 1 - text.len());
         text = zeros + &text;
     }
     let split = text.len() - digits;
-    format!("{}.{}", &text[..split], &text[split..])
+    let result = format!("{}.{}", &text[..split], &text[split..]);
+    phases.assemble = elapsed_ns(start);
+    (result, phases)
 }
 
 pub fn run_cli() -> io::Result<()> {
@@ -388,6 +707,12 @@ pub fn run_cli() -> io::Result<()> {
     }
     if first.as_deref() == Some("bench-memory") {
         return run_memory_benchmark(args);
+    }
+    if first.as_deref() == Some("bench-phases") {
+        return run_phase_profile(args);
+    }
+    if first.as_deref() == Some("bench-backends") {
+        return run_backend_comparison(args);
     }
     let digits = first
         .map(|value| value.parse::<usize>())
@@ -759,6 +1084,233 @@ fn run_memory_benchmark(mut args: impl Iterator<Item = String>) -> io::Result<()
     Ok(())
 }
 
+fn parse_mode(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("serial") => Some(false),
+        Some("parallel") => Some(true),
+        _ => None,
+    }
+}
+
+fn mode_name(parallel: bool) -> &'static str {
+    if parallel { "parallel" } else { "serial" }
+}
+
+fn ns_to_ms(ns: u64) -> f64 {
+    ns as f64 / 1_000_000.0
+}
+
+fn run_phase_profile(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let digits = parse_benchmark_arg(args.next(), "digits")?;
+    let repetitions = parse_benchmark_arg(args.next(), "repetitions")?;
+    let parallel = parse_mode(args.next().as_deref()).ok_or_else(invalid_phase_args)?;
+    let backend = match args.next() {
+        Some(value) => BackendKind::parse(&value)?,
+        None => BackendKind::Malachite,
+    };
+    if args.next().is_some()
+        || digits == 0
+        || digits > 1_000_000_000
+        || repetitions == 0
+        || repetitions > 100
+    {
+        return Err(invalid_phase_args());
+    }
+    let options = ComputeOptions {
+        parallel,
+        reuse_leaf_buffers: DEFAULT_OPTIONS.reuse_leaf_buffers,
+    };
+
+    let (warmup, _) = compute_e_with_backend(digits, options, backend, None);
+    if !matches_known_prefix(&warmup) {
+        return Err(io::Error::other(
+            "phase profile result does not match the known prefix of e",
+        ));
+    }
+    let expected = result_fingerprint(&warmup);
+    drop(warmup);
+
+    let header = PHASE_NAMES
+        .iter()
+        .map(|name| format!("{name}_ms"))
+        .collect::<Vec<_>>()
+        .join(",");
+    println!("digits,backend,mode,repetition,total_ms,{header}");
+    let mut runs = Vec::with_capacity(repetitions);
+    for repetition in 1..=repetitions {
+        let profile = SplitProfile::new();
+        let (result, phases) = compute_e_with_backend(digits, options, backend, Some(&profile));
+        if !matches_known_prefix(&result) || result_fingerprint(&result) != expected {
+            return Err(io::Error::other(
+                "phase profile produced an invalid or inconsistent result",
+            ));
+        }
+        drop(result);
+        let values = phases
+            .values()
+            .iter()
+            .map(|&ns| format!("{:.3}", ns_to_ms(ns)))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "{digits},{},{},{repetition},{:.3},{values}",
+            backend.name(),
+            mode_name(parallel),
+            ns_to_ms(phases.total()),
+        );
+        runs.push((phases, profile));
+    }
+
+    let median_total = median(runs.iter().map(|(p, _)| ns_to_ms(p.total())).collect());
+    println!();
+    println!("phase,median_ms,share_of_median_total_pct");
+    for (index, name) in PHASE_NAMES.iter().enumerate() {
+        let phase_median = median(
+            runs.iter()
+                .map(|(p, _)| ns_to_ms(p.values()[index]))
+                .collect(),
+        );
+        println!(
+            "{name},{phase_median:.3},{:.1}",
+            phase_median / median_total * 100.0
+        );
+    }
+    println!("total,{median_total:.3},100.0");
+
+    // Show the tree breakdown for the repetition whose total is closest to the median.
+    let (_, profile) = runs
+        .iter()
+        .min_by(|(a, _), (b, _)| {
+            (ns_to_ms(a.total()) - median_total)
+                .abs()
+                .total_cmp(&(ns_to_ms(b.total()) - median_total).abs())
+        })
+        .expect("at least one repetition");
+    println!();
+    println!("depth,merges,summed_merge_ms,slowest_merge_ms,largest_q_bits");
+    let rows = profile.depth_rows();
+    let mut critical_path_ns = 0;
+    for row in &rows {
+        critical_path_ns += row.max_ns;
+        println!(
+            "{},{},{:.3},{:.3},{}",
+            row.depth,
+            row.merges,
+            ns_to_ms(row.total_ns),
+            ns_to_ms(row.max_ns),
+            row.max_bits,
+        );
+    }
+    let leaf_count = profile.leaf_count.load(AtomicOrdering::Relaxed);
+    let leaf_ns = profile.leaf_ns.load(AtomicOrdering::Relaxed);
+    println!("leaves,{leaf_count},{:.3},,", ns_to_ms(leaf_ns));
+    println!(
+        "# summed times are CPU time across threads; slowest_merge_ms summed over depths = {:.3} ms is a lower bound on the merge critical path",
+        ns_to_ms(critical_path_ns)
+    );
+    println!(
+        "# threads available to Rayon: {}; set RAYON_NUM_THREADS to change",
+        rayon::current_num_threads()
+    );
+    Ok(())
+}
+
+fn run_backend_comparison(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let digits = parse_benchmark_arg(args.next(), "digits")?;
+    let repetitions = parse_benchmark_arg(args.next(), "repetitions")?;
+    if args.next().is_some()
+        || digits == 0
+        || digits > 1_000_000_000
+        || repetitions == 0
+        || repetitions > 100
+    {
+        return Err(invalid_backend_args());
+    }
+    if BackendKind::available().len() < 2 {
+        eprintln!("note: only malachite is compiled in; rebuild with --features gmp to compare");
+    }
+
+    println!("digits,backend,mode,repetition,elapsed_ms");
+    let mut reference = None;
+    let mut medians: Vec<(BackendKind, bool, f64)> = Vec::new();
+    for &backend in BackendKind::available() {
+        for parallel in [false, true] {
+            let options = ComputeOptions {
+                parallel,
+                reuse_leaf_buffers: DEFAULT_OPTIONS.reuse_leaf_buffers,
+            };
+            let (warmup, _) = compute_e_with_backend(digits, options, backend, None);
+            let fingerprint = result_fingerprint(&warmup);
+            if !matches_known_prefix(&warmup)
+                || *reference.get_or_insert(fingerprint) != fingerprint
+            {
+                return Err(io::Error::other(format!(
+                    "{} {} produced an invalid or inconsistent result",
+                    backend.name(),
+                    mode_name(parallel)
+                )));
+            }
+            drop(warmup);
+
+            let mut timings = Vec::with_capacity(repetitions);
+            for repetition in 1..=repetitions {
+                let start = Instant::now();
+                let (result, _) = compute_e_with_backend(digits, options, backend, None);
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+                if result_fingerprint(&result) != fingerprint {
+                    return Err(io::Error::other(
+                        "backend repetitions produced different results",
+                    ));
+                }
+                timings.push(elapsed_ms);
+                println!(
+                    "{digits},{},{},{repetition},{elapsed_ms:.3}",
+                    backend.name(),
+                    mode_name(parallel)
+                );
+            }
+            medians.push((backend, parallel, median(timings)));
+        }
+    }
+
+    println!();
+    println!("backend,mode,median_ms,vs_malachite_same_mode,parallel_speedup");
+    for &(backend, parallel, median_ms) in &medians {
+        let malachite = medians
+            .iter()
+            .find(|(b, p, _)| *b == BackendKind::Malachite && *p == parallel)
+            .map(|(_, _, ms)| *ms)
+            .expect("malachite always runs");
+        let serial = medians
+            .iter()
+            .find(|(b, p, _)| *b == backend && !*p)
+            .map(|(_, _, ms)| *ms)
+            .expect("serial always runs");
+        println!(
+            "{},{},{median_ms:.3},{:.2}x,{:.2}x",
+            backend.name(),
+            mode_name(parallel),
+            median_ms / malachite,
+            serial / median_ms,
+        );
+    }
+    Ok(())
+}
+
+fn invalid_phase_args() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "usage: e_computation bench-phases <digits> <repetitions> <serial|parallel> [malachite|gmp]",
+    )
+}
+
+fn invalid_backend_args() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "usage: e_computation bench-backends <digits> <repetitions>",
+    )
+}
+
 fn result_fingerprint(result: &str) -> (usize, u64) {
     let mut hasher = DefaultHasher::new();
     result.hash(&mut hasher);
@@ -863,6 +1415,38 @@ mod tests {
                 },
             );
             assert_eq!(reused, allocating);
+        }
+    }
+
+    #[test]
+    fn profiled_computation_matches_and_counts_every_node() {
+        let options = ComputeOptions {
+            parallel: true,
+            reuse_leaf_buffers: true,
+        };
+        let profile = SplitProfile::new();
+        let (profiled, phases) =
+            compute_e_with_backend(5_000, options, BackendKind::Malachite, Some(&profile));
+        assert_eq!(profiled, compute_e(5_000));
+        assert!(phases.total() > 0);
+        let merges: u64 = profile.depth_rows().iter().map(|row| row.merges).sum();
+        let leaves = profile.leaf_count.load(AtomicOrdering::Relaxed);
+        assert_eq!(merges + 1, leaves);
+        assert_eq!(profile.depth_rows()[0].merges, 1);
+    }
+
+    #[cfg(feature = "gmp")]
+    #[test]
+    fn gmp_backend_matches_malachite() {
+        for digits in [1, 20, 1_000, 20_000] {
+            for parallel in [false, true] {
+                let options = ComputeOptions {
+                    parallel,
+                    reuse_leaf_buffers: true,
+                };
+                let (gmp, _) = compute_e_with_backend(digits, options, BackendKind::Gmp, None);
+                assert_eq!(gmp, compute_e_with_options(digits, options));
+            }
         }
     }
 

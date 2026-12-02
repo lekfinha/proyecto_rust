@@ -94,6 +94,43 @@ reports allocation events, requested bytes, and peak heap growth for each
 repetition. This reuse is limited to leaf arithmetic; Malachite still manages
 the storage and scratch allocations for large multiplications.
 
+### Phase timing
+
+To see where the time goes, profile each phase of the computation:
+
+```sh
+target/release/e_computation bench-phases 10000000 3 parallel [malachite|gmp]
+```
+
+It reports the wall time of binary splitting, each step of the final
+arithmetic (`p + q`, `10^d`, the scale multiplication, and the division),
+decimal conversion, and string assembly, with each phase's share of the total.
+A second table breaks binary splitting down by recursion depth: number of
+merges, merge time summed over all nodes at that depth (CPU time when Rayon is
+active), the slowest single merge, and the largest `q` size in bits. The sum of
+the slowest merge per depth is a lower bound on the merge critical path, which
+limits parallel speedup. Profiling adds one timer per tree node, so use `bench`
+or `bench-backends` for headline timings. Set `RAYON_NUM_THREADS` to vary the
+thread count.
+
+### Arithmetic backend comparison
+
+The computation is generic over the big-integer backend. Malachite is always
+available; GMP (through `rug`) is behind the optional `gmp` feature:
+
+```sh
+cargo build --release --features gmp
+target/release/e_computation bench-backends 10000000 3
+```
+
+Each backend runs the identical binary-splitting and final-arithmetic code in
+serial and parallel modes. All results must match the same fingerprint. The
+summary reports medians, the ratio against Malachite in the same mode, and the
+parallel speedup. `rug` builds its own GMP (configured with `--enable-fat`, so
+it selects CPU-specific code at runtime) and needs a C toolchain and `m4`.
+GMP allocates through the C allocator, so `allocation-stats` does not count
+its allocations.
+
 To isolate large-integer multiplication from the `e` computation, run the
 microbenchmark:
 

@@ -1,0 +1,35 @@
+digits,backend,mode,repetition,total_ms,binary_split_ms,final_add_ms,final_pow10_ms,final_multiply_scale_ms,final_divide_ms,decimal_conversion_ms,string_assembly_ms
+10000000,malachite,parallel,1,1521.230,287.278,1.312,39.703,75.960,253.835,862.289,0.853
+10000000,malachite,parallel,2,1507.149,276.981,0.907,39.421,76.023,252.388,860.568,0.862
+10000000,malachite,parallel,3,1519.826,289.812,0.907,39.365,76.216,252.263,860.417,0.845
+
+phase,median_ms,share_of_median_total_pct
+binary_split,287.278,18.9
+final_add,0.907,0.1
+final_pow10,39.421,2.6
+final_multiply_scale,76.023,5.0
+final_divide,252.388,16.6
+decimal_conversion,860.568,56.6
+string_assembly,0.853,0.1
+total,1519.826,100.0
+
+depth,merges,summed_merge_ms,slowest_merge_ms,largest_q_bits
+0,1,74.403,74.403,33219349
+1,2,74.032,40.231,17471435
+2,4,71.348,20.050,8841331
+3,8,81.564,11.942,4442943
+4,16,79.351,5.613,2226666
+5,32,74.258,2.912,1114587
+6,64,64.625,1.149,557602
+7,128,61.572,0.579,278878
+8,256,63.629,0.428,139469
+9,512,74.640,0.265,69750
+10,1024,59.448,0.113,34887
+11,2048,40.985,0.049,17444
+12,4096,29.071,0.096,8722
+13,8192,19.834,0.012,4372
+14,16384,14.400,0.009,2196
+15,32768,9.405,0.006,1098
+leaves,65536,66.768,,
+# summed times are CPU time across threads; slowest_merge_ms summed over depths = 157.856 ms is a lower bound on the merge critical path
+# threads available to Rayon: 6; set RAYON_NUM_THREADS to change

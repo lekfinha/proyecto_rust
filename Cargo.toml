@@ -9,9 +9,11 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 malachite = { version = "0.14.0", default-features = false, features = ["std", "naturals_and_integers"] }
 rayon = "1.10"
+rug = { version = "1.30", default-features = false, features = ["integer", "std"], optional = true }
 
 [features]
 allocation-stats = []
+gmp = ["dep:rug"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
