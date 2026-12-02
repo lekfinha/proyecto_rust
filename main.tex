@@ -5,6 +5,9 @@
 \usepackage{parskip}
 \usepackage[bottom=1in]{geometry}
 
+% Encabezado de tabla en dos líneas
+\newcommand{\hd}[1]{\textbf{\begin{tabular}[b]{@{}c@{}}#1\end{tabular}}}
+
 \begin{document}
 
 \begin{center}
@@ -12,25 +15,50 @@
 \end{center}
 
 \section{Estado Actual, Arquitectura y Repositorio del Proyecto}
-La meta es calcular mil millones de dígitos de $e$. La implementación combina partición binaria, aritmética de precisión arbitraria de Malachite 0.14 (\texttt{Natural}) y paralelismo con Rayon.
+La meta es calcular mil millones de dígitos de $e$. La implementación combina partición binaria de la serie $\sum 1/k!$, aritmética de precisión arbitraria y paralelismo con Rayon.
 
-El tipo local \texttt{BigNat} es un envoltorio delgado de \texttt{Natural}. No implementa una representación propia en base $2^{15}$ ni una multiplicación FFT escrita en el proyecto.
+\textbf{Evolución.} La primera versión implementaba su propio tipo \texttt{BigNat} con limbs de 15 bits, multiplicación escolar para operandos pequeños y una FFT de punto flotante (\texttt{rustfft}) para operandos grandes; la división final y la conversión a decimal usaban \texttt{num-bigint}. Esa versión fue reemplazada por Malachite 0.14 (\texttt{Natural}) porque producía dígitos incorrectos a partir de unos 406.000 dígitos y era mucho más lenta (sección~\ref{sec:factores}). Hoy \texttt{BigNat} es un envoltorio delgado de \texttt{Natural}; el proyecto no contiene una multiplicación FFT propia.
 
-Se evaluó una cascada de precisiones desde 1.000 hasta 100.000.000 de dígitos. En la prueba de 100 millones, el tiempo mediano de la configuración paralela fue 22,301 s frente a 28,665 s en serie. La comparación documentada con y-cruncher reporta 2,715 s de tiempo de cómputo para este último; es una comparación entre implementaciones y límites de medición distintos, no una comparación aislada de bibliotecas.
+\textbf{Arquitectura.} El código está dividido en módulos: \texttt{compute} (partición binaria, aritmética final y perfilado por fase), \texttt{backend} (un trait con implementaciones para Malachite y, opcionalmente, GMP mediante \texttt{rug}), \texttt{bench} (comandos de benchmark con un arnés común de calentamiento, validación y medianas), \texttt{alloc\_stats} (asignador contador opcional) y \texttt{cli}. El mismo código compila a WebAssembly con hilos para una demo en el navegador.
+
+\textbf{Validación.} La salida de 1.000.000 de dígitos coincide byte a byte con la de y-cruncher, y 19 tamaños menores coinciden con su prefijo.
+
+\textbf{Resultado principal.} A 100 millones de dígitos, la configuración paralela tarda 22,3 s (mediana) frente a 28,7 s en serie. y-cruncher reporta 2,7 s de cómputo para la misma precisión; es una comparación entre implementaciones distintas, no entre bibliotecas aisladas.
+
+Todas las mediciones se hicieron en un AMD Ryzen 5 4500U (6 núcleos, 7 GB de RAM) con Linux, en compilación release.
 
 El avance y estado funcional del código puede revisarse íntegramente en el siguiente repositorio público: \url{https://github.com/lekfinha/proyecto_rust}
 
-\section{Justificación de Características Clave de Rust}
-La propiedad y los movimientos de Rust evitan copias implícitas del valor cuando se transfiere su propietario. No eliminan las asignaciones internas que necesita la aritmética de precisión arbitraria. En la partición binaria, los resultados hijos deben permanecer vivos mientras el nodo padre calcula sus productos; se liberan cuando dejan de ser necesarios. Por ello, move semantics es una ventaja de propiedad y seguridad, pero no demuestra por sí sola que el uso del heap sea óptimo.
+\section{Características de Rust utilizadas}
 
-\begin{itemize}
-    \item \textbf{Paralelismo con \texttt{rayon}:} \texttt{join} evalúa subárboles independientes de la partición binaria en paralelo. Esto puede reducir el tiempo de cómputo, aunque también permite que resultados intermedios de ambos subárboles estén vivos al mismo tiempo.
-    \item \textbf{Actualizaciones in-place en hojas:} La ruta usada actualmente actualiza los acumuladores \texttt{Natural} con multiplicación por un término pequeño y suma in-place. La prueba \texttt{bench-memory} compara esta reutilización con la versión que crea un resultado nuevo en cada actualización.
-\end{itemize}
+\begin{enumerate}
+    \item \textbf{Ownership, movimientos y RAII (\texttt{Drop}).} Cada número grande tiene un único dueño: pasarlo a otra función lo mueve sin copiarlo, y su memoria se libera exactamente cuando sale de alcance, sin recolector de basura. En la partición binaria, los resultados de cada subárbol se liberan en cuanto el nodo padre termina de combinarlos. El mismo mecanismo sirve para instrumentar: un \texttt{AllocationScope} marca la operación en curso y su \texttt{Drop} restaura la anterior. Ownership evita copias implícitas, pero no elimina las asignaciones internas de la aritmética (sección~\ref{sec:memoria}).
 
-\section{Experimentos de Memoria y Multiplicación}
-\subsection{Efecto de la reutilización de buffers}
-Se comparó la implementación actual con una variante de referencia que realiza las actualizaciones escalares de las hojas creando nuevos valores. Ambas variantes calcularon el mismo resultado. Los tiempos se midieron en una compilación release sin instrumentación; los contadores de asignación se obtuvieron en una ejecución aparte con el asignador instrumentado.
+    \item \textbf{Concurrencia segura con \texttt{Send}/\texttt{Sync} (Rayon).} \texttt{rayon::join} evalúa en paralelo las dos mitades de cada rango de la partición binaria. El compilador exige que lo que cruza entre hilos sea \texttt{Send} y que lo compartido sea \texttt{Sync}, de modo que las carreras de datos se descartan en tiempo de compilación. Los contadores del perfilador son atómicos por la misma razón.
+
+    \item \textbf{Traits y genéricos sin costo en tiempo de ejecución.} El trait \texttt{Backend} define las operaciones aritméticas que usa el algoritmo (multiplicar, sumar, dividir, convertir a decimal). La partición binaria es genérica sobre ese trait, y el compilador genera una versión especializada para cada biblioteca. Así se compara Malachite con GMP ejecutando exactamente el mismo algoritmo; la versión genérica midió el mismo tiempo que la anterior, dentro del ruido de medición (alrededor de 1\%).
+\end{enumerate}
+
+\textbf{Otras características usadas.} \textit{Features} de Cargo y \texttt{\#[cfg]} activan o eliminan en compilación el backend GMP, el asignador instrumentado y el código WebAssembly, sin costo cuando están apagados. El trait \texttt{GlobalAlloc} permite reemplazar el asignador global para contar asignaciones. Los préstamos mutables (\texttt{\&mut}) con operadores como \texttt{*=} y \texttt{+=} permiten actualizar en el lugar los acumuladores de las hojas.
+
+\section{Aspectos de Rust que dificultaron el desarrollo}
+
+\begin{enumerate}
+    \item \textbf{WebAssembly con hilos.} Ejecutar Rayon en el navegador requiere Rust nightly, recompilar la biblioteca estándar (\texttt{-Z build-std}), banderas de enlazado para memoria compartida y servir la página con cabeceras de aislamiento entre orígenes (COOP/COEP). Hacerlo funcionar necesitó un commit de corrección aparte.
+
+    \item \textbf{Poco control sobre la memoria de las bibliotecas.} Malachite no permite entregarle buffers reutilizables ni un asignador propio, y la API de asignadores por colección de Rust sigue siendo inestable. La única forma de medir fue reemplazar el asignador global con código \texttt{unsafe} y usar variables thread-local para atribuir cada asignación a una operación. Con GMP (vía \texttt{rug}) es peor: sus asignaciones pasan por el asignador de C y Rust no las ve, y compilarla requiere un toolchain de C.
+
+    \item \textbf{Ownership y asignaciones no son lo mismo.} Que una operación tome prestados sus operandos (\texttt{\&a * \&b}) o los consuma (\texttt{a * b}) decide si la biblioteca puede reutilizar un buffer o debe crear uno nuevo, así que el rendimiento depende de detalles de la API. Además, los resultados hijos deben vivir hasta que el padre los multiplique, y los closures de \texttt{join} deben ser \texttt{Send}. Por eso move semantics por sí sola no garantiza un uso de memoria óptimo.
+\end{enumerate}
+
+\section{Respuesta a la retroalimentación}
+
+\subsection{¿Es la mejor gestión de memoria? ¿Hay problemas con los vectores en el heap?}
+\label{sec:memoria}
+
+\textbf{En la primera versión, sí había problemas.} Cada multiplicación FFT reservaba dos vectores de números complejos \texttt{f64} de 16 bytes por elemento, con largo redondeado a potencia de dos, para representar limbs de 15 bits: más de 17 veces el tamaño del dato. Además creaba un planificador FFT nuevo en cada multiplicación, un vector de coeficientes \texttt{u64} y los limbs se guardaban en \texttt{u32} (32 bits para 15 bits útiles). Migrar a Malachite eliminó esos vectores propios; Malachite guarda los números en palabras de 64 bits y administra internamente sus buffers temporales.
+
+\textbf{Reutilización de buffers en las hojas.} Se comparó la versión actual, que actualiza los acumuladores en el lugar, con una variante que crea un valor nuevo en cada paso. Los tiempos se midieron sin instrumentación; las asignaciones, en una ejecución aparte con el asignador contador.
 
 \begin{center}
 \begin{tabular}{r r r r}
@@ -47,43 +75,149 @@ Se comparó la implementación actual con una variante de referencia que realiza
 
 \begin{center}
 \small
-\begin{tabular}{r r r r r}
+\begin{tabular}{r r r r r r}
 \hline
-\textbf{Dígitos} & \textbf{Eventos antes} & \textbf{Eventos reuso} & \textbf{Bytes antes} & \textbf{Bytes reuso} \\
+\textbf{Dígitos} & \hd{Eventos\\sin reuso} & \hd{Eventos\\con reuso} & \hd{MB\\sin reuso} & \hd{MB\\con reuso} & \hd{Cambio\\en MB} \\
 \hline
-100.000 & 52.913 & 11.344 & 9.884.068 & 8.627.732 \\
-1.000.000 & 466.322 & 91.807 & 234.195.500 & 220.271.828 \\
-10.000.000 & 4.182.837 & 823.534 & 3.476.229.108 & 3.323.163.828 \\
-100.000.000 & 39.681.781 & 8.352.179 & 45.020.814.852 & 43.283.038.948 \\
+100.000 & 52.913 & 11.344 & 9,3 & 8,1 & -12,5\% \\
+1.000.000 & 466.322 & 91.807 & 189,4 & 177,0 & -6,5\% \\
+10.000.000 & 4.182.837 & 823.534 & 2.636,2 & 2.504,2 & -5,0\% \\
+100.000.000 & 39.681.781 & 8.352.179 & 33.011,5 & 31.547,7 & -4,4\% \\
 \hline
 \end{tabular}
 \normalsize
 \end{center}
 
-La reutilización redujo los eventos de asignación cerca de 78--80\% y los bytes solicitados cerca de 4--13\%, pero el crecimiento máximo del heap medido no cambió (1,19 GB a 100 millones de dígitos). El tiempo release varió entre 1,16\% más lento y 2,67\% más rápido, por lo que no se observa una mejora sustancial del tiempo total. Los bytes solicitados son tráfico acumulado, no memoria residente simultáneamente. Esta prueba reutiliza almacenamiento en actualizaciones escalares de las hojas; no proporciona buffers scratch a las multiplicaciones grandes internas de Malachite ni identifica vectores individuales.
+Los eventos incluyen asignaciones y realocaciones; los MB ($10^6$ bytes) son memoria nueva solicitada (definición corregida, ver abajo), no memoria simultánea.
 
-\subsection{Multiplicación aislada}
-Para separar la multiplicación de la partición binaria de $e$, se multiplicaron operandos decimales deterministas e idénticos con Malachite y \texttt{num-bigint}. El parseo de operandos y la conversión de resultados a decimal para verificar igualdad quedaron fuera del intervalo medido. La multiplicación y la creación/liberación del resultado sí están incluidas. Cada mediana corresponde a siete repeticiones.
+La reutilización redujo los eventos de asignación cerca de 80\% y los bytes solicitados 4--13\%, pero el tiempo cambió entre +1,2\% y -2,7\% y el pico de memoria no cambió. Reducir la \emph{cantidad} de asignaciones no mejora el rendimiento.
+
+\textbf{Corrección de la métrica de bytes.} El informe anterior sumaba el tamaño \emph{completo} de cada realocación (por ejemplo, un buffer que crece de 1 a 2, 4 y 8 KiB contaba 15 KiB en vez de 8). Ahora se cuenta solo el crecimiento. A 100 millones de dígitos hubo 4,67 millones de asignaciones nuevas y 3,68 millones de realocaciones, con \textbf{31,5 GB} solicitados (la métrica anterior daba 43,3 GB, un 37\% de sobreestimación). Por operación: conversión decimal 43\%, fusiones recursivas 40\%, aritmética final 17\% y hojas 0,4\%.
+
+\textbf{Problemas que siguen presentes.}
+\begin{itemize}
+    \item \textbf{El pico de memoria impide la meta en esta máquina.} El heap crece linealmente: 13 MB a 1 millón, 126 MB a 10 millones y 1,19 GB a 100 millones de dígitos. Extrapolando, mil millones de dígitos necesitarían cerca de 12 GB, más que los 7 GB del equipo.
+    \item \textbf{Copias evitables del resultado.} La conversión decimal produce un \texttt{String} completo y luego \texttt{format!} lo copia entero para insertar el punto decimal. A mil millones de dígitos, cada copia es de 1 GB.
+    \item \textbf{Valores grandes que viven más de lo necesario.} El numerador $p$ sigue vivo hasta el final, incluso durante la conversión decimal, aunque ya no se usa después de calcular $p+q$. Además, $(p+q)\cdot 10^d$ se construye completo, con el doble de tamaño que el resultado, solo para dividirlo después.
+    \item \textbf{El paralelismo aumenta la memoria viva y la contención.} Con \texttt{join} los resultados intermedios de ambos subárboles existen a la vez, y el tiempo de CPU total de las fusiones sube 47\% en paralelo (9,9 s frente a 14,5 s a 100 millones de dígitos), lo que sugiere competencia por ancho de banda de memoria o caché. Esto es una inferencia a partir de tiempos, no una medición directa.
+\end{itemize}
+
+\textbf{Conclusión.} La gestión de memoria actual no es óptima, pero las mediciones indican que el número de asignaciones no es el cuello de botella del tiempo. El problema real es el \emph{pico} de memoria para llegar a mil millones de dígitos. Falta medir directamente el costo del asignador (por ejemplo, reemplazándolo por mimalloc) y atribuir el pico a cada fase.
+
+\subsection{¿Qué factores pesan más en la eficiencia del cómputo?}
+\label{sec:factores}
+
+\textbf{Distribución del tiempo por fase.} Se midió cada fase por separado a 100 millones de dígitos (segundos, mediana de 3 ejecuciones):
+
+\begin{center}
+\small
+\begin{tabular}{l r r r r}
+\hline
+\textbf{Fase} & \hd{Malachite\\serie} & \hd{Malachite\\paralelo} & \hd{GMP\\serie} & \hd{GMP\\paralelo} \\
+\hline
+Partición binaria & 10,42 (38\%) & 4,29 (20\%) & 15,94 (38\%) & 6,73 (21\%) \\
+$10^d$ & 0,44 & 0,46 & 0,79 & 0,79 \\
+Multiplicación por $10^d$ & 0,98 & 1,02 & 2,27 & 2,31 \\
+División final & 3,20 (12\%) & 3,35 (15\%) & 4,83 (12\%) & 4,89 (15\%) \\
+Conversión a decimal & 12,10 (45\%) & 12,52 (58\%) & 17,65 (43\%) & 17,60 (54\%) \\
+\hline
+Total & 27,17 & 21,64 & 41,49 & 32,36 \\
+\hline
+\end{tabular}
+\normalsize
+\end{center}
+
+La \textbf{conversión a decimal} es la fase más costosa en todos los tamaños medidos (38--58\% del total entre 1 millón y 100 millones de dígitos), seguida de la división final.
+
+\textbf{Paralelismo.} Solo la partición binaria está paralelizada. Todo lo demás corre en un hilo y representa el 80\% del tiempo paralelo a 100 millones de dígitos. Por la ley de Amdahl, aunque la partición binaria tardara cero, la aceleración total no podría superar 1,57$\times$; la medida es 1,28$\times$. Dentro de la partición binaria, la fusión final (dos multiplicaciones) tarda 1 s en un solo hilo, y las fusiones más lentas de los tres niveles superiores suman cerca de 1,9 s de los 4,3 s. Variando la cantidad de hilos a 10 millones de dígitos:
+
+\begin{center}
+\begin{tabular}{r r r r r}
+\hline
+\textbf{Hilos} & \textbf{Partición (ms)} & \textbf{Resto (ms)} & \textbf{Total (ms)} & \textbf{Aceleración} \\
+\hline
+1 & 730,3 & 1.246,1 & 1.976,4 & 1,00$\times$ \\
+2 & 442,3 & 1.246,3 & 1.688,6 & 1,17$\times$ \\
+4 & 329,4 & 1.243,1 & 1.572,5 & 1,26$\times$ \\
+6 & 287,3 & 1.232,5 & 1.519,8 & 1,30$\times$ \\
+\hline
+\end{tabular}
+\end{center}
+
+\textbf{Algoritmo y biblioteca de multiplicación.} Malachite no permite elegir sus algoritmos internos, así que el efecto se midió comparando implementaciones completas:
+
+\begin{itemize}
+    \item \textbf{FFT propia (primera versión) frente a Malachite} (tiempo total del programa, mediana de 3). La FFT de punto flotante deja de ser exacta: desde unos 406.000 dígitos el resultado es incorrecto (a 1 millón de dígitos, el primer error aparece cerca del dígito 349.962). Esto es consistente con el error de redondeo de una FFT en \texttt{f64} cuando los coeficientes de la convolución se acercan a los 53 bits de mantisa.
+
+\begin{center}
+\begin{tabular}{r r r r}
+\hline
+\textbf{Dígitos} & \textbf{FFT propia (s)} & \textbf{Malachite (s)} & \textbf{Razón} \\
+\hline
+10.000 & 0,005 & 0,002 & 2,5$\times$ \\
+100.000 & 0,105 & 0,012 & 8,8$\times$ \\
+400.000 & 1,293 & 0,050 & 25,9$\times$ \\
+1.000.000 & 6,881 (incorrecto) & 0,130 & 52,9$\times$ \\
+\hline
+\end{tabular}
+\end{center}
+
+    La primera versión también usaba \texttt{num-bigint} para la división y la conversión decimal, así que la diferencia no se debe solo a la FFT.
+
+    \item \textbf{Multiplicación aislada, Malachite frente a \texttt{num-bigint}} (operandos idénticos, mediana de 7):
 
 \begin{center}
 \begin{tabular}{r r r r}
 \hline
 \textbf{Dígitos por operando} & \textbf{Malachite (ms)} & \textbf{\texttt{num-bigint} (ms)} & \textbf{Razón} \\
 \hline
-1.000 & 0,001583 & 0,002222 & 1,40x \\
-10.000 & 0,055204 & 0,088693 & 1,61x \\
-100.000 & 0,485762 & 2,900780 & 5,98x \\
-1.000.000 & 6,263117 & 87,899533 & 14,04x \\
+1.000 & 0,001583 & 0,002222 & 1,40$\times$ \\
+10.000 & 0,055204 & 0,088693 & 1,61$\times$ \\
+100.000 & 0,485762 & 2,900780 & 5,98$\times$ \\
+1.000.000 & 6,263117 & 87,899533 & 14,04$\times$ \\
 \hline
 \end{tabular}
 \end{center}
 
-En estos operandos, la operación de multiplicación de Malachite fue más rápida que la de \texttt{num-bigint}, con una diferencia mayor a precisiones altas. Es una comparación entre backends sobre una forma de operandos concreta: no permite seleccionar ni comparar los algoritmos internos privados de cada biblioteca, ni generalizar a otros tamaños, hardware o patrones de datos. No se midió una implementación GMP.
+    \item \textbf{Cálculo completo de $e$, Malachite frente a GMP} (mismo algoritmo, segundos, mediana de 5 a 1 y 10 millones y de 3 a 100 millones):
 
-\subsection{Interpretación y límites}
-Las asignaciones de hojas son muy numerosas, pero representan una fracción pequeña del tráfico de bytes de la ejecución completa; por eso reducir sus eventos no cambió apreciablemente el heap máximo ni el tiempo total. En el perfil original de 100 millones de dígitos, el formato decimal y las fusiones recursivas representaron aproximadamente 40\% y 38\% de los bytes solicitados, respectivamente. Las mediciones no prueban fragmentación ni que preasignar todos los vectores sea mejor. El siguiente paso para evaluar otra estrategia de memoria sería comparar una implementación que reutilice buffers en las fusiones o en la conversión decimal, manteniendo constantes algoritmo, precisión y paralelismo.
+\begin{center}
+\begin{tabular}{r l r r r}
+\hline
+\textbf{Dígitos} & \textbf{Modo} & \textbf{Malachite} & \textbf{GMP} & \textbf{GMP / Malachite} \\
+\hline
+1.000.000 & serie & 0,144 & 0,153 & 1,07$\times$ \\
+1.000.000 & paralelo & 0,125 & 0,138 & 1,10$\times$ \\
+10.000.000 & serie & 2,003 & 2,580 & 1,29$\times$ \\
+10.000.000 & paralelo & 1,536 & 2,041 & 1,33$\times$ \\
+100.000.000 & serie & 27,545 & 41,582 & 1,51$\times$ \\
+100.000.000 & paralelo & 21,574 & 34,663 & 1,61$\times$ \\
+\hline
+\end{tabular}
+\end{center}
+\end{itemize}
 
-Las mediciones de asignación utilizan un asignador instrumentado, cuyo tiempo no debe compararse con tiempos release normales. La microprueba compara Malachite con \texttt{num-bigint}, no algoritmos internos seleccionables. Los resultados son específicos de la máquina y de estas entradas.
+\textbf{Forma del árbol.} Variar el tamaño de las hojas (8--128 términos) y el umbral de paralelismo (64--4096 términos) en 20 combinaciones a 10 millones de dígitos dio tiempos entre 1.538 y 1.570 ms, una diferencia de 2\% dentro del ruido. Estos parámetros no son un factor relevante.
+
+\textbf{Resumen de factores, de mayor a menor impacto.}
+\begin{enumerate}
+    \item \textbf{Algoritmo de multiplicación y su exactitud:} la FFT propia fue hasta 53$\times$ más lenta e incorrecta desde unos 406.000 dígitos.
+    \item \textbf{Conversión a decimal y división final, ambas en un solo hilo:} 54--74\% del tiempo y el límite de la aceleración paralela.
+    \item \textbf{Biblioteca aritmética:} Malachite fue entre 1,07$\times$ y 1,61$\times$ más rápida que GMP en esta carga.
+    \item \textbf{Paralelismo de la partición binaria:} 2,4$\times$ en esa fase con 6 hilos, 1,28$\times$ en total.
+    \item \textbf{Asignaciones en el heap:} reducir 80\% los eventos cambió el tiempo menos de 3\%. Su impacto principal es el pico de memoria.
+    \item \textbf{Forma del árbol:} sin efecto medible.
+\end{enumerate}
+
+\subsection{¿Consideraron Malachite?}
+Sí. El proyecto migró a Malachite 0.14 y hoy es la biblioteca por defecto. Además se agregó GMP (mediante \texttt{rug}) como backend opcional para compararlas con el mismo algoritmo. Contra lo esperado, en esta carga y en este equipo Malachite fue más rápida que GMP en todas las fases: la fusión final de la partición binaria (dos multiplicaciones) tardó 0,94 s frente a 2,0 s, la división 3,2 s frente a 4,8 s y la conversión a decimal 12,1 s frente a 17,7 s (en serie, 100 millones de dígitos). Enlazar la GMP del sistema en vez de la que compila \texttt{rug} dio el mismo resultado. Es una medición en un solo procesador (AMD Zen 2) y no debe generalizarse a otros equipos u operaciones.
+
+\section{Limitaciones y próximos pasos}
+\begin{itemize}
+    \item Las mediciones a 100 millones de dígitos usan 3 repeticiones; el equipo tenía 7 GB de RAM con swap en uso por otros procesos.
+    \item Los tiempos con el asignador instrumentado no deben compararse con tiempos normales; GMP asigna memoria fuera del asignador de Rust y no se cuenta.
+    \item Próximos pasos: una conversión a decimal divide-y-vencerás que procese las dos mitades en paralelo (ataca la fase más costosa); reducir el pico de memoria eliminando las copias y los valores que viven de más; medir el costo del asignador con mimalloc.
+\end{itemize}
 
 \vspace{0.5cm}
 \textbf{Referencias y enlaces de interés:}
@@ -95,6 +229,7 @@ Las mediciones de asignación utilizan un asignador instrumentado, cuyo tiempo n
     \item \href{https://github.com/Mysticial/y-cruncher-Formulas}{Repositorio Github: y-cruncher-Formulas} (\href{https://github.com/Mysticial/y-cruncher-Formulas/blob/master/Official\%20Formulas/e\%20-\%20exp(1).cfg}{Fórmula de $e$})
     \item \href{https://www.numberworld.org/y-cruncher/internals/binary-splitting.html}{y-cruncher Internals: Algoritmos de Binary Splitting e Hyperdescent}
     % \item \href{https://en.wikipedia.org/wiki/Sch\%C3\%B6nhage\%E2\%80\%93Strassen_algorithm}{Algoritmo de Schönhage–Strassen (Wikipedia)}
+    \item \href{https://www.malachite.rs/}{Malachite: aritmética de precisión arbitraria en Rust puro}
     \item \href{https://crates.io/crates/rug}{Crate: rug (GMP binding para Rust)}
     \item \href{https://gmplib.org/}{The GNU Multiple Precision Arithmetic Library (GMP)}
     % \item \href{https://users.rust-lang.org/t/announcing-dashu-yet-another-arbitrary-precision-library/81225}{Alternativa Rust puro para precisión arbitraria: dashu}

@@ -1,0 +1,8 @@
+# leaf_terms=32,parallel_cutoff=256,rayon_threads=6,allocation_stats=true
+digits,strategy,repetition,elapsed_ms,alloc_events,realloc_events,requested_bytes,legacy_requested_bytes,peak_live_bytes,peak_growth_bytes
+100000,allocating,1,11.999,45217,7696,9275668,9884068,779015,729992
+# allocating median: 11.999 ms
+100000,buffer-reuse,1,9.533,6886,4458,8116420,8627732,779015,729992
+# buffer-reuse median: 9.533 ms
+# buffer-reuse change vs allocating: -20.55%
+# timings include counting-allocator overhead; use an uninstrumented build for timing comparisons

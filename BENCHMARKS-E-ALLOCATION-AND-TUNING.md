@@ -80,6 +80,22 @@ Corrected requested bytes by operation at 100M digits:
 | Final arithmetic | 3,349 | 5,268,416,720 |
 | Decimal formatting | 2,276,414 | 13,483,111,444 |
 
+## Buffer reuse with corrected bytes (parallel)
+
+`bench-memory <digits> <repetitions> parallel` with `allocation-stats`
+(1 repetition at 100K, 10M and 100M; 3 at 1M; allocation counts were identical
+across repetitions). Events are allocations plus reallocations.
+
+| Digits | Events, allocating | Events, reuse | Requested bytes, allocating | Requested bytes, reuse | Change | Old definition, allocating → reuse |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100,000 | 52,913 | 11,344 | 9,275,668 | 8,116,420 | -12.5% | 9,884,068 → 8,627,732 |
+| 1,000,000 | 466,322 | 91,807 | 189,359,228 | 177,041,260 | -6.5% | 234,195,500 → 220,271,828 |
+| 10,000,000 | 4,182,837 | 823,534 | 2,636,178,012 | 2,504,239,452 | -5.0% | 3,476,229,108 → 3,323,163,828 |
+| 100,000,000 | 39,681,781 | 8,352,179 | 33,011,542,860 | 31,547,665,468 | -4.4% | 45,020,814,852 → 43,283,038,948 |
+
+The old-definition and event columns reproduce the earlier report exactly.
+Peak heap growth was the same for both strategies at every size.
+
 ## Tree tuning at 10M digits (parallel, median ms)
 
 | `--leaf-terms` \ `--parallel-cutoff` | 64 | 256 | 1024 | 4096 |

@@ -20,7 +20,7 @@
 - **The arithmetic library matters, and here Malachite beat GMP.** Running the
   identical algorithm on GMP (through `rug`) was **1.07x** slower at 1M digits,
   **1.29x** at 10M, and **1.51x** at 100M (serial). GMP was slower in every
-  phase: the single top-level multiplication took 2.0 s against 0.94 s, the
+  phase: the top-level merge (two multiplications) took 2.0 s against 0.94 s, the
   division 4.8 s against 3.2 s, and decimal conversion 17.7 s against 12.1 s.
   Linking Arch's system GMP 6.3 instead of the copy `rug` builds gave the same
   result, so this is not a build-configuration artifact.
