@@ -198,12 +198,29 @@ independent implementation when validating precision.
 
 ### Browser (WebAssembly)
 
-The WebAssembly library exports `compute_e_browser(digits)`. It accepts a
-precision from 1 to 1,000,000 digits and reports invalid values as JavaScript
-errors. The demo initializes a Rayon thread pool and computes in a Web Worker
-so the page remains responsive. Other callers must initialize the generated
-`initThreadPool(numThreads)` export after loading the module and before
-calling `compute_e_browser`.
+The WebAssembly library exports:
+
+| Export | Purpose |
+|---|---|
+| `compute_e_browser(digits)` | Returns e to `digits` decimal places |
+| `compute_e_profiled(digits)` | Same computation; the returned object has `take_result()` and `phase_ms` (milliseconds per phase) |
+| `phase_names()` | Phase names, in the order of `phase_ms` |
+| `max_browser_digits()` | Largest accepted precision (10,000,000) |
+| `initThreadPool(n)` | Starts `n` Rayon threads; call once after loading the module and before computing |
+
+Invalid precisions are reported as JavaScript errors. Timing in WebAssembly
+uses `performance.now()` through the `web-time` crate, because
+`std::time::Instant` is not available on `wasm32-unknown-unknown`.
+
+The demo page computes in a Web Worker (`web/worker.js`) so the page stays
+responsive. It lets you choose the number of Rayon threads, shows the
+computation time without the one-time module and thread start-up, draws the
+time of each phase, and previews the first 10,000 digits with buttons to
+download or copy the full result. "Cancel" terminates the worker, which also
+stops its Rayon threads, and starts a new one. Changing the thread count also
+starts a new worker, because the thread pool can be created only once per
+worker. Above about 1,000,000 digits a computation can take from seconds to
+over a minute.
 
 WASM threads require nightly Rust with `rust-src`, shared-memory linker
 settings from `.cargo/config.toml`, and cross-origin isolation headers. Install

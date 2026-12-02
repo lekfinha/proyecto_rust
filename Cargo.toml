@@ -18,6 +18,8 @@ gmp = ["dep:rug"]
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 wasm-bindgen-rayon = { version = "1.3", features = ["no-bundler"] }
+# std::time::Instant panics on wasm32-unknown-unknown; web-time uses performance.now().
+web-time = "1"
 
 [dev-dependencies]
 num-bigint = "0.4"

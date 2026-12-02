@@ -6,7 +6,10 @@ use crate::backend::GmpNat;
 use crate::backend::{Backend, BackendKind, BigNat};
 use rayon::join;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 pub(crate) const DEFAULT_LEAF_TERMS: u32 = 32;
 pub(crate) const DEFAULT_PARALLEL_CUTOFF: u32 = 256;

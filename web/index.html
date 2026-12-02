@@ -5,74 +5,394 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Compute e with Rust and WebAssembly</title>
     <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --fg: #1f2328;
+        --muted: #59636e;
+        --panel: #f6f8fa;
+        --border: #d1d9e0;
+        --accent: #0969da;
+        --bar: #0969da;
+        --bar-serial: #bc4c00;
+        --error: #cf222e;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0d1117;
+          --fg: #e6edf3;
+          --muted: #9198a1;
+          --panel: #151b23;
+          --border: #3d444d;
+          --accent: #4493f8;
+          --bar: #4493f8;
+          --bar-serial: #e3713c;
+          --error: #f85149;
+        }
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 16px/1.5 system-ui, sans-serif;
+      }
+      main {
+        max-width: 56rem;
+        margin: 0 auto;
+        padding: 1.5rem 1rem 3rem;
+      }
+      h1 { margin-top: 0; }
+      h2 { font-size: 1.1rem; margin: 1.5rem 0 0.5rem; }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: end;
+        gap: 0.75rem 1rem;
+      }
+      .controls label {
+        display: flex;
+        flex-direction: column;
+        gap: 0.25rem;
+        font-size: 0.9rem;
+        color: var(--muted);
+      }
+      input, select, button {
+        font: inherit;
+        padding: 0.35rem 0.6rem;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--panel);
+        color: var(--fg);
+      }
+      input { width: 10rem; }
+      button { cursor: pointer; }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #ffffff;
+      }
+      button:disabled { cursor: default; opacity: 0.5; }
+      #status { min-height: 1.5em; margin: 1rem 0 0; }
+      #status.error { color: var(--error); }
+      .stats {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem 1.5rem;
+        margin: 0.5rem 0 0;
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+      .stats strong { color: var(--fg); font-variant-numeric: tabular-nums; }
+      .phases { display: grid; gap: 0.35rem; }
+      .phase {
+        display: grid;
+        grid-template-columns: 11rem 1fr 7.5rem;
+        align-items: center;
+        gap: 0.5rem;
+        font-size: 0.9rem;
+      }
+      .phase .track {
+        height: 0.9rem;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        overflow: hidden;
+      }
+      .phase .fill { height: 100%; background: var(--bar-serial); }
+      .phase .fill.parallel { background: var(--bar); }
+      .phase .value { text-align: right; font-variant-numeric: tabular-nums; }
+      .legend { color: var(--muted); font-size: 0.85rem; margin: 0.5rem 0 0; }
+      .swatch {
+        display: inline-block;
+        width: 0.8rem;
+        height: 0.8rem;
+        border-radius: 2px;
+        vertical-align: -0.1rem;
+      }
+      .result-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+      .result-actions span { color: var(--muted); font-size: 0.9rem; }
       #result {
         max-height: 60vh;
         overflow: auto;
         padding: 1rem;
-        background: #f6f8fa;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 6px;
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
         line-height: 1.6;
         white-space: pre-wrap;
         overflow-wrap: anywhere;
+      }
+      [hidden] { display: none !important; }
+      @media (max-width: 40rem) {
+        .phase { grid-template-columns: 7.5rem 1fr 6rem; font-size: 0.8rem; }
       }
     </style>
   </head>
   <body>
     <main>
       <h1>Compute e</h1>
-      <label for="digits">Digits after the decimal point (1–1,000,000)</label>
-      <input id="digits" type="number" min="1" max="1000000" step="1" value="1000">
-      <button id="compute">Compute</button>
+      <div class="controls">
+        <label>
+          Digits after the decimal point
+          <input id="digits" type="number" min="1" max="10000000" step="1" value="10000">
+        </label>
+        <label>
+          Rayon threads
+          <select id="threads"></select>
+        </label>
+        <button id="compute" class="primary" disabled>Compute</button>
+        <button id="cancel" disabled>Cancel</button>
+      </div>
+      <p class="legend">Up to 10,000,000 digits. Above about 1,000,000 digits a computation can take from seconds to over a minute.</p>
       <p id="status" role="status" aria-live="polite"></p>
-      <pre id="result"></pre>
+      <div class="stats" id="stats" hidden></div>
+
+      <section id="phases-section" hidden>
+        <h2>Time per phase</h2>
+        <div class="phases" id="phases"></div>
+        <p class="legend">
+          <span class="swatch" style="background: var(--bar)"></span> runs in parallel
+          &nbsp; <span class="swatch" style="background: var(--bar-serial)"></span> runs on one thread
+        </p>
+      </section>
+
+      <section id="result-section" hidden>
+        <h2>Result</h2>
+        <div class="result-actions">
+          <button id="download">Download .txt</button>
+          <button id="copy">Copy all digits</button>
+          <span id="preview-note"></span>
+        </div>
+        <pre id="result"></pre>
+      </section>
     </main>
     <script type="module">
-      const digits = document.querySelector("#digits");
-      const button = document.querySelector("#compute");
-      const status = document.querySelector("#status");
-      const result = document.querySelector("#result");
-      const worker = new Worker("./worker.js", { type: "module" });
-      let startedAt;
+      const DIGITS_PER_LINE = 50;
+      const PREVIEW_LINES = 200;
+      const PHASE_LABELS = {
+        binary_split: "Binary splitting",
+        final_add: "p + q",
+        final_pow10: "10^d",
+        final_multiply_scale: "Multiply by 10^d",
+        final_divide: "Division",
+        decimal_conversion: "Decimal conversion",
+        string_assembly: "String assembly",
+      };
+      const PARALLEL_PHASES = new Set(["binary_split"]);
 
-      function formatResult(value) {
+      const $ = (selector) => document.querySelector(selector);
+      const digitsInput = $("#digits");
+      const threadsSelect = $("#threads");
+      const computeButton = $("#compute");
+      const cancelButton = $("#cancel");
+      const status = $("#status");
+      const stats = $("#stats");
+      const phasesSection = $("#phases-section");
+      const phases = $("#phases");
+      const resultSection = $("#result-section");
+      const result = $("#result");
+      const previewNote = $("#preview-note");
+
+      let worker;
+      let ready = false;
+      let busy = false;
+      let initMs = 0;
+      let phaseNames = [];
+      let fullResult = "";
+      let lastDigits = 0;
+      let tick;
+
+      const formatMs = (ms) =>
+        ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(ms < 10 ? 2 : 1)} ms`;
+      const formatInt = (n) => n.toLocaleString("en-US");
+
+      function setStatus(text, isError = false) {
+        status.textContent = text;
+        status.classList.toggle("error", isError);
+      }
+
+      function updateButtons() {
+        computeButton.disabled = !ready || busy;
+        cancelButton.disabled = !busy;
+        threadsSelect.disabled = busy;
+      }
+
+      function stopTimer() {
+        clearInterval(tick);
+        tick = undefined;
+      }
+
+      // Thread choices: 1, 2, 4, 8, ... and the full core count.
+      const cores = navigator.hardwareConcurrency || 1;
+      const choices = new Set([cores]);
+      for (let n = 1; n < cores; n *= 2) choices.add(n);
+      for (const n of [...choices].sort((a, b) => a - b)) {
+        const option = new Option(n === cores ? `${n} (all cores)` : String(n), n);
+        threadsSelect.append(option);
+      }
+      threadsSelect.value = String(cores);
+
+      // Start a fresh worker. Used at start-up, to change the thread count,
+      // and to cancel (terminating a worker also stops its Rayon threads).
+      function startWorker() {
+        worker?.terminate();
+        stopTimer();
+        ready = false;
+        busy = false;
+        updateButtons();
+        const threads = Number(threadsSelect.value);
+        setStatus(`Loading WebAssembly and starting ${threads} thread${threads === 1 ? "" : "s"}…`);
+        worker = new Worker("./worker.js", { type: "module" });
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", (event) => {
+          event.preventDefault();
+          stopTimer();
+          busy = false;
+          ready = false;
+          updateButtons();
+          setStatus(`Worker error: ${event.message || "the worker failed to start"}`, true);
+        });
+        worker.postMessage({ type: "init", threads });
+      }
+
+      function onMessage({ data }) {
+        if (data.type === "ready") {
+          ready = true;
+          initMs = data.initMs;
+          phaseNames = data.phaseNames;
+          digitsInput.max = String(data.maxDigits);
+          updateButtons();
+          setStatus(`Ready: ${data.threads} thread${data.threads === 1 ? "" : "s"}, set up in ${formatMs(data.initMs)}.`);
+        } else if (data.type === "result") {
+          stopTimer();
+          busy = false;
+          updateButtons();
+          showResult(data);
+        } else if (data.type === "error") {
+          stopTimer();
+          busy = false;
+          updateButtons();
+          if (data.fatal) {
+            // A WebAssembly trap (for example out of memory) can leave the
+            // module unusable, so start over with a fresh worker.
+            setStatus(`Error: ${data.error}. Restarting the worker…`, true);
+            setTimeout(startWorker, 1500);
+          } else {
+            setStatus(`Error: ${data.error}`, true);
+          }
+        }
+      }
+
+      function showResult({ digits, result: value, computeMs, phaseMs }) {
+        fullResult = value;
+        lastDigits = digits;
+        const threads = Number(threadsSelect.value);
+        setStatus(`Computed ${formatInt(digits)} digits.`);
+        stats.hidden = false;
+        stats.innerHTML = "";
+        for (const [label, text] of [
+          ["Computation", formatMs(computeMs)],
+          ["Threads", String(threads)],
+          ["One-time setup (not included)", formatMs(initMs)],
+        ]) {
+          const item = document.createElement("span");
+          item.append(`${label}: `);
+          const strong = document.createElement("strong");
+          strong.textContent = text;
+          item.append(strong);
+          stats.append(item);
+        }
+
+        const total = phaseMs.reduce((sum, ms) => sum + ms, 0) || 1;
+        const largest = Math.max(...phaseMs) || 1;
+        phases.innerHTML = "";
+        phaseNames.forEach((name, index) => {
+          const ms = phaseMs[index];
+          const row = document.createElement("div");
+          row.className = "phase";
+          const label = document.createElement("span");
+          label.textContent = PHASE_LABELS[name] ?? name;
+          const track = document.createElement("div");
+          track.className = "track";
+          const fill = document.createElement("div");
+          fill.className = PARALLEL_PHASES.has(name) ? "fill parallel" : "fill";
+          fill.style.width = `${(ms / largest) * 100}%`;
+          track.append(fill);
+          const valueCell = document.createElement("span");
+          valueCell.className = "value";
+          valueCell.textContent = `${formatMs(ms)} · ${Math.round((ms / total) * 100)}%`;
+          row.append(label, track, valueCell);
+          phases.append(row);
+        });
+        phasesSection.hidden = false;
+
+        result.textContent = formatPreview(value);
+        const shownDigits = Math.min(digits, PREVIEW_LINES * DIGITS_PER_LINE);
+        previewNote.textContent =
+          shownDigits < digits
+            ? `Showing the first ${formatInt(shownDigits)} of ${formatInt(digits)} digits.`
+            : "";
+        resultSection.hidden = false;
+      }
+
+      function formatPreview(value) {
         const [integer, fractional] = value.split(".");
-        const lines = [`${integer}.${fractional.slice(0, 50)}`];
-        for (let offset = 50; offset < fractional.length; offset += 50) {
-          lines.push(fractional.slice(offset, offset + 50));
+        const lines = [];
+        const end = Math.min(fractional.length, PREVIEW_LINES * DIGITS_PER_LINE);
+        for (let offset = 0; offset < end; offset += DIGITS_PER_LINE) {
+          const chunk = fractional.slice(offset, Math.min(offset + DIGITS_PER_LINE, end));
+          lines.push(offset === 0 ? `${integer}.${chunk}` : chunk);
         }
         return lines.join("\n");
       }
 
-      if (!crossOriginIsolated) {
-        status.textContent =
-          "Threaded WebAssembly needs cross-origin isolation; start the included server.";
-        button.disabled = true;
-      }
-
-      button.addEventListener("click", () => {
-        if (!digits.reportValidity()) return;
-        result.textContent = "";
-        status.textContent = "Computing…";
-        button.disabled = true;
-        startedAt = performance.now();
-        worker.postMessage(Number(digits.value));
+      computeButton.addEventListener("click", () => {
+        if (!digitsInput.reportValidity()) return;
+        const digits = Number(digitsInput.value);
+        busy = true;
+        updateButtons();
+        const startedAt = performance.now();
+        const update = () =>
+          setStatus(`Computing ${formatInt(digits)} digits… ${((performance.now() - startedAt) / 1000).toFixed(1)} s`);
+        update();
+        tick = setInterval(update, 100);
+        worker.postMessage({ type: "compute", digits });
       });
 
-      worker.addEventListener("message", ({ data }) => {
-        button.disabled = false;
-        if (data.error) {
-          status.textContent = `Error: ${data.error}`;
-          return;
+      cancelButton.addEventListener("click", () => {
+        startWorker();
+        setStatus("Cancelled. Restarting the worker…");
+      });
+
+      threadsSelect.addEventListener("change", startWorker);
+
+      $("#download").addEventListener("click", () => {
+        const url = URL.createObjectURL(new Blob([fullResult], { type: "text/plain" }));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `e-${lastDigits}-digits.txt`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+
+      $("#copy").addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(fullResult);
+          setStatus(`Copied ${formatInt(lastDigits)} digits to the clipboard.`);
+        } catch (error) {
+          setStatus(`Could not copy: ${error.message}`, true);
         }
-        result.textContent = formatResult(data.result);
-        status.textContent =
-          `Finished in ${((performance.now() - startedAt) / 1000).toFixed(2)} s using ${data.threadCount} Rayon threads`;
       });
 
-      worker.addEventListener("error", (event) => {
-        button.disabled = false;
-        status.textContent = `Worker error: ${event.message}`;
-      });
+      if (!crossOriginIsolated) {
+        setStatus(
+          "Threaded WebAssembly needs cross-origin isolation; start the included server (python3 web/serve.py).",
+          true,
+        );
+      } else {
+        startWorker();
+      }
     </script>
   </body>
 </html>
