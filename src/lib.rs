@@ -233,9 +233,13 @@ fn read_allocation_metrics(baseline_live_bytes: usize) -> AllocationMetrics {
 #[derive(Clone, Copy)]
 struct ComputeOptions {
     parallel: bool,
+    reuse_leaf_buffers: bool,
 }
 
-const DEFAULT_OPTIONS: ComputeOptions = ComputeOptions { parallel: true };
+const DEFAULT_OPTIONS: ComputeOptions = ComputeOptions {
+    parallel: true,
+    reuse_leaf_buffers: true,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct BigNat(Natural);
@@ -262,6 +266,14 @@ impl BigNat {
         Self(&self.0 * Natural::from(factor))
     }
 
+    fn mul_small_assign(&mut self, factor: u32) {
+        self.0 *= Natural::from(factor);
+    }
+
+    fn add_one_assign(&mut self) {
+        self.0 += Natural::from(1u32);
+    }
+
     fn mul(&self, other: &Self) -> Self {
         Self(&self.0 * &other.0)
     }
@@ -281,9 +293,15 @@ fn binary_split(a: u32, b: u32, options: ComputeOptions) -> (BigNat, BigNat) {
         let mut p = BigNat::zero();
         let mut q = BigNat::one();
         for k in (a + 1)..=b {
-            p = p.mul_small(k);
-            p.add_assign(&BigNat::one());
-            q = q.mul_small(k);
+            if options.reuse_leaf_buffers {
+                p.mul_small_assign(k);
+                p.add_one_assign();
+                q.mul_small_assign(k);
+            } else {
+                p = p.mul_small(k);
+                p.add_assign(&BigNat::one());
+                q = q.mul_small(k);
+            }
         }
         return (p, q);
     }
@@ -368,6 +386,9 @@ pub fn run_cli() -> io::Result<()> {
     if first.as_deref() == Some("bench-alloc") {
         return run_allocation_profile(args);
     }
+    if first.as_deref() == Some("bench-memory") {
+        return run_memory_benchmark(args);
+    }
     let digits = first
         .map(|value| value.parse::<usize>())
         .transpose()
@@ -413,7 +434,10 @@ fn run_benchmark(mut args: impl Iterator<Item = String>) -> io::Result<()> {
         return Err(invalid_benchmark_args());
     }
 
-    let options = ComputeOptions { parallel };
+    let options = ComputeOptions {
+        parallel,
+        reuse_leaf_buffers: DEFAULT_OPTIONS.reuse_leaf_buffers,
+    };
 
     // Warm up the same configuration, then measure only computation and formatting.
     let expected = compute_e_with_options(digits, options);
@@ -502,7 +526,10 @@ fn run_allocation_profile(args: impl Iterator<Item = String>) -> io::Result<()> 
             return Err(invalid_allocation_profile_args());
         }
 
-        let options = ComputeOptions { parallel };
+        let options = ComputeOptions {
+            parallel,
+            reuse_leaf_buffers: DEFAULT_OPTIONS.reuse_leaf_buffers,
+        };
         let allocation_baseline = reset_allocation_metrics();
         let start = Instant::now();
         let result = compute_e_with_options(digits, options);
@@ -553,10 +580,19 @@ fn run_e_experiment_matrix(mut args: impl Iterator<Item = String>) -> io::Result
         return Err(invalid_e_matrix_args());
     }
 
-    let baseline = ComputeOptions { parallel: false };
+    let baseline = ComputeOptions {
+        parallel: false,
+        reuse_leaf_buffers: DEFAULT_OPTIONS.reuse_leaf_buffers,
+    };
     let configurations = [
         ("malachite-serial", baseline),
-        ("malachite-parallel", ComputeOptions { parallel: true }),
+        (
+            "malachite-parallel",
+            ComputeOptions {
+                parallel: true,
+                reuse_leaf_buffers: DEFAULT_OPTIONS.reuse_leaf_buffers,
+            },
+        ),
     ];
 
     #[cfg(feature = "allocation-stats")]
@@ -636,6 +672,93 @@ fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
+fn run_memory_benchmark(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let digits = parse_benchmark_arg(args.next(), "digits")?;
+    let repetitions = parse_benchmark_arg(args.next(), "repetitions")?;
+    let parallel = match args.next().as_deref() {
+        Some("serial") => false,
+        Some("parallel") => true,
+        _ => return Err(invalid_memory_benchmark_args()),
+    };
+    if args.next().is_some()
+        || digits == 0
+        || digits > 1_000_000_000
+        || repetitions == 0
+        || repetitions > 100
+    {
+        return Err(invalid_memory_benchmark_args());
+    }
+
+    #[cfg(feature = "allocation-stats")]
+    println!(
+        "digits,strategy,repetition,elapsed_ms,alloc_events,requested_bytes,peak_growth_bytes"
+    );
+    #[cfg(not(feature = "allocation-stats"))]
+    println!("digits,strategy,repetition,elapsed_ms");
+
+    let mut expected_fingerprint = None;
+    let mut medians = Vec::with_capacity(2);
+    for (name, reuse_leaf_buffers) in [("allocating", false), ("buffer-reuse", true)] {
+        let options = ComputeOptions {
+            parallel,
+            reuse_leaf_buffers,
+        };
+        let warmup = compute_e_with_options(digits, options);
+        if !matches_known_prefix(&warmup) {
+            return Err(io::Error::other(format!(
+                "{name} strategy did not match the known prefix of e"
+            )));
+        }
+        let fingerprint = result_fingerprint(&warmup);
+        if let Some(expected) = expected_fingerprint {
+            if expected != fingerprint {
+                return Err(io::Error::other(
+                    "memory strategies produced different results",
+                ));
+            }
+        } else {
+            expected_fingerprint = Some(fingerprint);
+        }
+        drop(warmup);
+
+        let mut timings = Vec::with_capacity(repetitions);
+        for repetition in 1..=repetitions {
+            #[cfg(feature = "allocation-stats")]
+            let allocation_baseline = reset_allocation_metrics();
+            let start = Instant::now();
+            let result = compute_e_with_options(digits, options);
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            #[cfg(feature = "allocation-stats")]
+            let metrics = read_allocation_metrics(allocation_baseline);
+            if !matches_known_prefix(&result)
+                || result_fingerprint(&result) != expected_fingerprint.expect("warm-up ran")
+            {
+                return Err(io::Error::other(format!(
+                    "{name} strategy produced an invalid or inconsistent result"
+                )));
+            }
+            timings.push(elapsed_ms);
+            #[cfg(feature = "allocation-stats")]
+            println!(
+                "{digits},{name},{repetition},{elapsed_ms:.3},{},{},{}",
+                metrics.events,
+                metrics.requested_bytes,
+                metrics
+                    .peak_live_bytes
+                    .saturating_sub(metrics.starting_live_bytes),
+            );
+            #[cfg(not(feature = "allocation-stats"))]
+            println!("{digits},{name},{repetition},{elapsed_ms:.3}");
+        }
+        let median_ms = median(timings);
+        medians.push((name, median_ms));
+        println!("# {name} median: {median_ms:.3} ms");
+    }
+    let change_pct = (medians[1].1 / medians[0].1 - 1.0) * 100.0;
+    println!("# buffer-reuse change vs allocating: {change_pct:+.2}%");
+    Ok(())
+}
+
 fn result_fingerprint(result: &str) -> (usize, u64) {
     let mut hasher = DefaultHasher::new();
     result.hash(&mut hasher);
@@ -670,6 +793,13 @@ fn invalid_allocation_profile_args() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         "usage: e_computation bench-alloc <digits> <serial|parallel>",
+    )
+}
+
+fn invalid_memory_benchmark_args() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "usage: e_computation bench-memory <digits> <repetitions> <serial|parallel>",
     )
 }
 
@@ -716,9 +846,42 @@ mod tests {
     }
 
     #[test]
+    fn leaf_buffer_reuse_preserves_the_computed_result() {
+        for digits in [100, 1_000] {
+            let allocating = compute_e_with_options(
+                digits,
+                ComputeOptions {
+                    parallel: false,
+                    reuse_leaf_buffers: false,
+                },
+            );
+            let reused = compute_e_with_options(
+                digits,
+                ComputeOptions {
+                    parallel: false,
+                    reuse_leaf_buffers: true,
+                },
+            );
+            assert_eq!(reused, allocating);
+        }
+    }
+
+    #[test]
     fn serial_and_parallel_binary_splitting_match() {
-        let serial = compute_e_with_options(100, ComputeOptions { parallel: false });
-        let parallel = compute_e_with_options(100, ComputeOptions { parallel: true });
+        let serial = compute_e_with_options(
+            100,
+            ComputeOptions {
+                parallel: false,
+                reuse_leaf_buffers: DEFAULT_OPTIONS.reuse_leaf_buffers,
+            },
+        );
+        let parallel = compute_e_with_options(
+            100,
+            ComputeOptions {
+                parallel: true,
+                reuse_leaf_buffers: DEFAULT_OPTIONS.reuse_leaf_buffers,
+            },
+        );
         assert_eq!(serial, parallel);
     }
 }

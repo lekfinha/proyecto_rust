@@ -12,40 +12,78 @@
 \end{center}
 
 \section{Estado Actual, Arquitectura y Repositorio del Proyecto}
-El objetivo de este proyecto radica en computar $1.000.000.000$ de dígitos de la constante matemática $e$, rivalizando conceptualmente con programas orientados a récords como \texttt{y-cruncher}. A la fecha, se ha implementado la infraestructura lógica inicial utilizando Rust.
+La meta es calcular mil millones de dígitos de $e$. La implementación combina partición binaria, aritmética de precisión arbitraria de Malachite 0.14 (\texttt{Natural}) y paralelismo con Rayon.
 
-La topología principal se basa en la serie de Taylor para la función exponencial, evaluada a través del método de partición binaria (\textit{Binary Splitting}). Este esquema de "divide y vencerás" construye un árbol recursivo que fusiona numeradores y denominadores parciales, lo que reduce la proliferación de términos grandes y permite converger en un tiempo asintótico de $\mathcal{O}(N\log(N)^2)$. Se diseñó una estructura numérica personalizada denominada \texttt{BigNat} orientada a la manipulación en "Little-endian base-$2^{15}$". Para procesar los productos en los niveles superiores del árbol, la arquitectura incluye una multiplicación fundamentada en la Transformada Rápida de Fourier (FFT), orquestada por medio del \textit{crate} \texttt{rustfft}, mientras que paraleliza independientemente los subárboles izquierdos y derechos maximizando el rendimiento multinúcleo.
+El tipo local \texttt{BigNat} es un envoltorio delgado de \texttt{Natural}. No implementa una representación propia en base $2^{15}$ ni una multiplicación FFT escrita en el proyecto.
+
+Se evaluó una cascada de precisiones desde 1.000 hasta 100.000.000 de dígitos. En la prueba de 100 millones, el tiempo mediano de la configuración paralela fue 22,301 s frente a 28,665 s en serie. La comparación documentada con y-cruncher reporta 2,715 s de tiempo de cómputo para este último; es una comparación entre implementaciones y límites de medición distintos, no una comparación aislada de bibliotecas.
 
 El avance y estado funcional del código puede revisarse íntegramente en el siguiente repositorio público: \url{https://github.com/lekfinha/proyecto_rust}
 
-Adicionalmente, al calcular $1.000.000$ dígitos, se evidencia que la implementación actual es más lenta comparando con el tiempo de ejecución de \texttt{y-cruncher}, lo que indica la necesidad de optimizaciones profundas y la reconsideración de ciertas decisiones de diseño.
-
 \section{Justificación de Características Clave de Rust}
-El diseño y rendimiento de la arquitectura actual se ha sustentado en el uso intencional de características distintivas del lenguaje Rust:
+La propiedad y los movimientos de Rust evitan copias implícitas del valor cuando se transfiere su propietario. No eliminan las asignaciones internas que necesita la aritmética de precisión arbitraria. En la partición binaria, los resultados hijos deben permanecer vivos mientras el nodo padre calcula sus productos; se liberan cuando dejan de ser necesarios. Por ello, move semantics es una ventaja de propiedad y seguridad, pero no demuestra por sí sola que el uso del heap sea óptimo.
 
 \begin{itemize}
-    \item \textbf{Paralelismo Seguro por Defecto (Data-Race Freedom) vía \texttt{rayon}:} Se adoptó el \textit{crate} \texttt{rayon}, empleando su directiva \texttt{join(||, ||)} para bifurcar simultáneamente la evaluación del árbol de partición binaria en el algoritmo \textit{Hyperdescent}. Rust fue determinante en esta selección; el compilador verifica de forma estricta, en tiempo de compilación, que múltiples hilos no muten simultáneamente las variables estructurales sin protección, garantizando una paralelización agresiva inmune a condiciones de carrera (\textit{race conditions}).
-
-    \item \textbf{Gestión Determinista de Memoria (Ownership y Move Semantics):} La evaluación de mil millones de dígitos requiere instanciar estructuras de cientos de megabytes en cada nodo del árbol. Al transferir las variables $P$ y $Q$ por valor (movimiento) durante los retornos recursivos, el modelo de propiedad de Rust asegura que la memoria de los nodos hijos sea liberada de inmediato al salir de su ámbito (\textit{scope}). 
-
-    \item \textbf{Abstracciones de Costo Cero y Sistema de Rasgos (Traits):} Se planea una refactorización profunda para sobrecargar operadores matemáticos mediante los \textit{traits} nativos como \texttt{std::ops::AddAssign} y \texttt{std::ops::Mul}. Esta característica permite redactar algoritmos matemáticos complejos utilizando notación algebraica natural sin sacrificar la velocidad del código a bajo nivel, facilitando una futura transición a motores de cálculo externos como la Transformada Numérica (NTT).
+    \item \textbf{Paralelismo con \texttt{rayon}:} \texttt{join} evalúa subárboles independientes de la partición binaria en paralelo. Esto puede reducir el tiempo de cómputo, aunque también permite que resultados intermedios de ambos subárboles estén vivos al mismo tiempo.
+    \item \textbf{Actualizaciones in-place en hojas:} La ruta usada actualmente actualiza los acumuladores \texttt{Natural} con multiplicación por un término pequeño y suma in-place. La prueba \texttt{bench-memory} compara esta reutilización con la versión que crea un resultado nuevo en cada actualización.
 \end{itemize}
 
-\section{Barreras Estructurales y Dificultades con Rust}
-El camino hacia el rendimiento extremo reveló aspectos del ecosistema Rust que han obstaculizado el avance, exigiendo un rediseño táctico:
+\section{Experimentos de Memoria y Multiplicación}
+\subsection{Efecto de la reutilización de buffers}
+Se comparó la implementación actual con una variante de referencia que realiza las actualizaciones escalares de las hojas creando nuevos valores. Ambas variantes calcularon el mismo resultado. Los tiempos se midieron en una compilación release sin instrumentación; los contadores de asignación se obtuvieron en una ejecución aparte con el asignador instrumentado.
 
-\begin{itemize}
-    \item \textbf{Degradación de Precisión en Tipos Primitivos (\texttt{f64}) para HPC:} La dificultad más severa radica en la implementación actual de la multiplicación FFT. El ecosistema estándar en Rust (\texttt{rustfft}) opera internamente con números de coma flotante \texttt{f64}. Las especificaciones IEEE 754 imponen un límite absoluto de 53 bits a la mantisa (aprox. $9 \times 10^{15}$). Al calcular transformadas con arreglos gigantescos, el ruido de redondeo trigonométrico contamina la exactitud de los coeficientes. 
+\begin{center}
+\begin{tabular}{r r r r}
+\hline
+\textbf{Dígitos} & \textbf{Sin reuso (ms)} & \textbf{Con reuso (ms)} & \textbf{Cambio} \\
+\hline
+100.000 & 9,053 & 9,158 & +1,16\% \\
+1.000.000 & 128,297 & 124,868 & -2,67\% \\
+10.000.000 & 1.656,552 & 1.637,723 & -1,14\% \\
+100.000.000 & 22.519,317 & 22.220,137 & -1,33\% \\
+\hline
+\end{tabular}
+\end{center}
 
-    \item \textbf{Complicaciones de Portabilidad por Interfaces de Funciones Foráneas (FFI):} Frente al colapso matemático inminente de \texttt{f64}, la alternativa viable es incorporar el \textit{crate} \texttt{rug}, un conector a la biblioteca C GNU GMP. No obstante, Rust complica severamente esta ruta. La dependencia de bibliotecas C complica la compilación cruzada (\textit{cross-compiling}) de Cargo, obligando a los desarrolladores a instalar utilidades del sistema como el procesador de macros \texttt{m4} y herramientas GNU. Esto pervierte la naturaleza autocontenida y el flujo de Integración Continua del proyecto original en Rust puro.
+\begin{center}
+\small
+\begin{tabular}{r r r r r}
+\hline
+\textbf{Dígitos} & \textbf{Eventos antes} & \textbf{Eventos reuso} & \textbf{Bytes antes} & \textbf{Bytes reuso} \\
+\hline
+100.000 & 52.913 & 11.344 & 9.884.068 & 8.627.732 \\
+1.000.000 & 466.322 & 91.807 & 234.195.500 & 220.271.828 \\
+10.000.000 & 4.182.837 & 823.534 & 3.476.229.108 & 3.323.163.828 \\
+100.000.000 & 39.681.781 & 8.352.179 & 45.020.814.852 & 43.283.038.948 \\
+\hline
+\end{tabular}
+\normalsize
+\end{center}
 
-    \item \textbf{Curva de Aprendizaje del Borrow Checker en Mutación In-Situ (In-Place Mutation):} Para optimizar la memoria y evitar la fragmentación severa al escalar a mil millones de dígitos, se debe dejar de crear Vectores nuevos, reutilizando búferes preasignados. Sin embargo, el \textit{Borrow Checker} de Rust impide de forma restrictiva poseer referencias mutables aliasadas entre diferentes secciones del código. \end{itemize}
+La reutilización redujo los eventos de asignación cerca de 78--80\% y los bytes solicitados cerca de 4--13\%, pero el crecimiento máximo del heap medido no cambió (1,19 GB a 100 millones de dígitos). El tiempo release varió entre 1,16\% más lento y 2,67\% más rápido, por lo que no se observa una mejora sustancial del tiempo total. Los bytes solicitados son tráfico acumulado, no memoria residente simultáneamente. Esta prueba reutiliza almacenamiento en actualizaciones escalares de las hojas; no proporciona buffers scratch a las multiplicaciones grandes internas de Malachite ni identifica vectores individuales.
 
-% \section*{Conclusión Técnica y Pasos a Seguir}
-%
-% El desarrollo inicial evidencia un entendimiento robusto de las arquitecturas HPC, empleando paralelismo y división binaria. No obstante, las proyecciones teóricas demostraron que la utilización de operaciones de punto flotante en la transformada de Fourier acumula errores irrecuperables cuando se exceden ciertos límites topológicos de tamaño. Asimismo, las rutinas de conversión de base por fuerza bruta paralizarán el sistema en los pasos terminales del cálculo.
-%
-% El equipo debe enfocar su siguiente ciclo de desarrollo en dos frentes inmediatos. En primer lugar, la sustitución imperativa de la multiplicación basada en \texttt{rustfft} por un integrador aritmético blindado. Si se desea conservar un entorno en Rust puro y evitar la disonancia de herramientas C externas (FFI), la migración a la biblioteca \texttt{dashu} es altamente aconsejable, asumiendo un costo temporal menor frente a su estabilidad probada. Si, por el contrario, el objetivo central del proyecto reside exclusivamente en rivalizar en velocidad métrica bruta con los récords mundiales de \texttt{y-cruncher}, el acoplamiento de la biblioteca \texttt{rug} (y por extensión del motor GMP Schönhage-Strassen) es el único vector matemáticamente válido para manejar la convolución polinomial en escala logarítmica extrema sin perder la paridad del resultado. Finalmente, el equipo debe desarrollar o importar una heurística de Inversión de Newton para agilizar radicalmente el cuello de botella asintótico presente en la conversión de base decimal.
+\subsection{Multiplicación aislada}
+Para separar la multiplicación de la partición binaria de $e$, se multiplicaron operandos decimales deterministas e idénticos con Malachite y \texttt{num-bigint}. El parseo de operandos y la conversión de resultados a decimal para verificar igualdad quedaron fuera del intervalo medido. La multiplicación y la creación/liberación del resultado sí están incluidas. Cada mediana corresponde a siete repeticiones.
+
+\begin{center}
+\begin{tabular}{r r r r}
+\hline
+\textbf{Dígitos por operando} & \textbf{Malachite (ms)} & \textbf{\texttt{num-bigint} (ms)} & \textbf{Razón} \\
+\hline
+1.000 & 0,001583 & 0,002222 & 1,40x \\
+10.000 & 0,055204 & 0,088693 & 1,61x \\
+100.000 & 0,485762 & 2,900780 & 5,98x \\
+1.000.000 & 6,263117 & 87,899533 & 14,04x \\
+\hline
+\end{tabular}
+\end{center}
+
+En estos operandos, la operación de multiplicación de Malachite fue más rápida que la de \texttt{num-bigint}, con una diferencia mayor a precisiones altas. Es una comparación entre backends sobre una forma de operandos concreta: no permite seleccionar ni comparar los algoritmos internos privados de cada biblioteca, ni generalizar a otros tamaños, hardware o patrones de datos. No se midió una implementación GMP.
+
+\subsection{Interpretación y límites}
+Las asignaciones de hojas son muy numerosas, pero representan una fracción pequeña del tráfico de bytes de la ejecución completa; por eso reducir sus eventos no cambió apreciablemente el heap máximo ni el tiempo total. En el perfil original de 100 millones de dígitos, el formato decimal y las fusiones recursivas representaron aproximadamente 40\% y 38\% de los bytes solicitados, respectivamente. Las mediciones no prueban fragmentación ni que preasignar todos los vectores sea mejor. El siguiente paso para evaluar otra estrategia de memoria sería comparar una implementación que reutilice buffers en las fusiones o en la conversión decimal, manteniendo constantes algoritmo, precisión y paralelismo.
+
+Las mediciones de asignación utilizan un asignador instrumentado, cuyo tiempo no debe compararse con tiempos release normales. La microprueba compara Malachite con \texttt{num-bigint}, no algoritmos internos seleccionables. Los resultados son específicos de la máquina y de estas entradas.
 
 \vspace{0.5cm}
 \textbf{Referencias y enlaces de interés:}

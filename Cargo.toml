@@ -19,3 +19,7 @@ wasm-bindgen-rayon = { version = "1.3", features = ["no-bundler"] }
 
 [dev-dependencies]
 num-bigint = "0.4"
+
+[[bench]]
+name = "multiplication"
+harness = false

@@ -79,6 +79,35 @@ Requested bytes are cumulative allocation traffic, while peak live bytes are
 the maximum simultaneous process allocations observed by the counting
 allocator.
 
+To compare the original allocating binary-split leaf updates with in-place
+buffer reuse, run:
+
+```sh
+target/release/e_computation bench-memory 1000000 5 parallel
+```
+
+The current implementation uses Malachite's in-place scalar multiplication and
+addition in the binary-split leaves. `bench-memory` runs both the allocating
+baseline and this buffer-reuse path, verifies that their results match, and
+reports median release timings. With `allocation-stats` enabled, it also
+reports allocation events, requested bytes, and peak heap growth for each
+repetition. This reuse is limited to leaf arithmetic; Malachite still manages
+the storage and scratch allocations for large multiplications.
+
+To isolate large-integer multiplication from the `e` computation, run the
+microbenchmark:
+
+```sh
+cargo bench --bench multiplication
+cargo bench --bench multiplication -- 1000000 7
+```
+
+It multiplies identical deterministic operands using Malachite and `num-bigint`,
+with operand parsing and result validation outside the timed interval. The
+default sizes range from 1,000 to 1,000,000 decimal digits. This compares the
+two library multiplication backends on the same inputs; it is not a comparison
+of individual multiplication algorithms exposed within either library.
+
 For total process peak RSS, wrap the ordinary build with GNU `time`:
 
 ```sh

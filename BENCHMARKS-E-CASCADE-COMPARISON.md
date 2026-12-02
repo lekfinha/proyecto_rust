@@ -96,6 +96,55 @@ Arithmetic scopes count allocations made during calls to Malachite at the
 corresponding operation sites; they do not provide stack traces inside
 Malachite. Unscoped runtime includes allocations such as Rayon/runtime setup.
 
+### Buffer-reuse experiment
+
+The current leaf calculation can update its `Natural` accumulators in place
+when multiplying by a small term and adding one. To estimate the effect, the
+`bench-memory` command compared that path against the previous allocating leaf
+updates, with all other computation and parallel settings held constant. Both
+paths produced identical output.
+
+Release timing used the uninstrumented build and the median of five runs at
+100K and 1M digits and three runs at 10M and 100M digits. Allocation metrics
+were collected separately with `allocation-stats`; the figures below are per
+computation (one measured run at 100K, 10M, and 100M; three at 1M).
+
+| Decimal digits | Allocating median (ms) | Buffer reuse median (ms) | Time change | Allocating events | Reuse events | Allocating requested bytes | Reuse requested bytes | Peak growth (both) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100,000 | 9.053 | 9.158 | +1.16% | 52,913 | 11,344 | 9,884,068 | 8,627,732 | 729,992 |
+| 1,000,000 | 128.297 | 124.868 | -2.67% | 466,322 | 91,807 | 234,195,500 | 220,271,828 | 12,985,912 |
+| 10,000,000 | 1,656.552 | 1,637.723 | -1.14% | 4,182,837 | 823,534 | 3,476,229,108 | 3,323,163,828 | 125,646,176 |
+| 100,000,000 | 22,519.317 | 22,220.137 | -1.33% | 39,681,781 | 8,352,179 | 45,020,814,852 | 43,283,038,948 | 1,189,334,168 |
+
+In-place leaf updates reduce allocation events by about 78–80%, but requested
+bytes fall by only about 4–13%, and peak heap growth is unchanged. The
+uninstrumented runtime change is small (from 1.16% slower to 2.67% faster), so
+these measurements do not show a substantial overall speedup. This experiment
+reuses buffers for small leaf arithmetic; it does not supply reusable scratch
+buffers to Malachite's large multiplication implementation.
+
+### Isolated multiplication microbenchmark
+
+To compare multiplication backends without binary splitting, operand parsing,
+or decimal formatting in the timed interval, the benchmark multiplied the same
+deterministic operands with Malachite and `num-bigint`. Each result was checked
+for equality outside the timed interval. The table shows the median of seven
+runs; operands and result allocation/deallocation are included in each
+multiplication measurement.
+
+| Operand digits | Malachite (ns/multiplication) | `num-bigint` (ns/multiplication) | `num-bigint` / Malachite |
+|---:|---:|---:|---:|
+| 1,000 | 1,583 | 2,222 | 1.40x |
+| 10,000 | 55,204 | 88,693 | 1.61x |
+| 100,000 | 485,762 | 2,900,780 | 5.98x |
+| 1,000,000 | 6,263,117 | 87,899,533 | 14.04x |
+
+On this workload, Malachite's multiplication operation was faster than
+`num-bigint` at every tested size, with a larger gap at higher precision. This
+is a backend comparison, not a way to select or compare the private
+multiplication algorithms within either library, and should not be generalized
+to all operand shapes or platforms.
+
 ### y-cruncher benchmark
 
 y-cruncher v0.8.7 Build 9547-icx was run three times per precision using:
