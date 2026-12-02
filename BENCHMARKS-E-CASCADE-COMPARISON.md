@@ -56,6 +56,46 @@ The timing covers binary splitting and decimal-string conversion; printing and
 the post-run fingerprint checks are outside the timed interval. The build did
 not enable the optional allocation-statistics feature.
 
+### Rust heap allocation benchmark
+
+The allocation profile used an optimized build with the optional counting
+allocator, then ran one Rayon-parallel computation at each cascade precision:
+
+```sh
+cargo build --release --features allocation-stats
+target/release/e_computation bench-alloc <digits> parallel
+```
+
+Each run passed the known-prefix check. Allocation counts and requested bytes
+include allocations and reallocations; requested bytes are cumulative traffic,
+not peak memory. Peak heap growth is peak live heap minus the starting live
+heap. The instrumented elapsed times are single-run measurements and are not
+directly comparable to the uninstrumented timing medians above.
+
+| Decimal digits | Elapsed (ms) | Allocation events | Requested bytes | Peak heap growth (bytes) |
+|---:|---:|---:|---:|---:|
+| 1,000 | 0.788 | 802 | 73,132 | 42,555 |
+| 10,000 | 1.839 | 6,086 | 663,060 | 123,512 |
+| 100,000 | 15.162 | 52,993 | 9,932,252 | 777,296 |
+| 1,000,000 | 161.709 | 466,402 | 234,243,684 | 13,033,216 |
+| 10,000,000 | 2,007.791 | 4,182,917 | 3,476,277,292 | 125,693,480 |
+| 100,000,000 | 24,303.014 | 39,681,861 | 45,020,863,036 | 1,189,381,472 |
+
+Requested bytes by allocation scope:
+
+| Decimal digits | Unscoped runtime | Binary-split leaf arithmetic | Recursive merge arithmetic | Final arithmetic | Decimal formatting |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | 40,536 | 15,144 | 4,824 | 4,640 | 7,988 |
+| 10,000 | 48,184 | 144,272 | 166,120 | 153,560 | 150,924 |
+| 100,000 | 48,184 | 1,477,232 | 3,405,312 | 2,533,384 | 2,468,140 |
+| 1,000,000 | 48,184 | 15,751,416 | 80,467,304 | 74,037,176 | 63,939,604 |
+| 10,000,000 | 48,184 | 174,659,456 | 1,293,009,000 | 785,719,600 | 1,222,841,052 |
+| 100,000,000 | 48,184 | 1,986,103,840 | 17,291,506,432 | 7,530,522,936 | 18,212,681,644 |
+
+Arithmetic scopes count allocations made during calls to Malachite at the
+corresponding operation sites; they do not provide stack traces inside
+Malachite. Unscoped runtime includes allocations such as Rayon/runtime setup.
+
 ### y-cruncher benchmark
 
 y-cruncher v0.8.7 Build 9547-icx was run three times per precision using:
