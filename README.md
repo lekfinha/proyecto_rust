@@ -98,18 +98,20 @@ so the page remains responsive. Other callers must initialize the generated
 `initThreadPool(numThreads)` export after loading the module and before
 calling `compute_e_browser`.
 
-WASM threads require nightly Rust with `rust-src`, the atomics and bulk-memory
-target features, and cross-origin isolation headers. Install the toolchain and
-`wasm-pack` if needed, then build the threaded package:
+WASM threads require nightly Rust with `rust-src`, shared-memory linker
+settings from `.cargo/config.toml`, and cross-origin isolation headers. Install
+the toolchain and `wasm-pack` if needed, then build the threaded package:
 
 ```sh
 rustup toolchain install nightly --component rust-src --target wasm32-unknown-unknown
 cargo install wasm-pack
-RUSTFLAGS='-C target-feature=+atomics,+bulk-memory' \
-  rustup run nightly wasm-pack build --target web --out-dir web/pkg . \
+rustup run nightly wasm-pack build --no-opt --target web --out-dir web/pkg . \
   -- -Z build-std=panic_abort,std
 python3 web/serve.py
 ```
+
+`--no-opt` skips wasm-pack's default `wasm-opt` step, which is not configured
+here to enable WebAssembly threads; Rust's release build remains optimized.
 
 If `wasm-pack` is not found after installation, add `$HOME/.cargo/bin` to
 `PATH`. Open <http://127.0.0.1:8000/> and choose a precision. The included

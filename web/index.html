@@ -4,6 +4,18 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Compute e with Rust and WebAssembly</title>
+    <style>
+      #result {
+        max-height: 60vh;
+        overflow: auto;
+        padding: 1rem;
+        background: #f6f8fa;
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        line-height: 1.6;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+    </style>
   </head>
   <body>
     <main>
@@ -21,6 +33,15 @@
       const result = document.querySelector("#result");
       const worker = new Worker("./worker.js", { type: "module" });
       let startedAt;
+
+      function formatResult(value) {
+        const [integer, fractional] = value.split(".");
+        const lines = [`${integer}.${fractional.slice(0, 50)}`];
+        for (let offset = 50; offset < fractional.length; offset += 50) {
+          lines.push(fractional.slice(offset, offset + 50));
+        }
+        return lines.join("\n");
+      }
 
       if (!crossOriginIsolated) {
         status.textContent =
@@ -43,7 +64,7 @@
           status.textContent = `Error: ${data.error}`;
           return;
         }
-        result.textContent = data.result;
+        result.textContent = formatResult(data.result);
         status.textContent =
           `Finished in ${((performance.now() - startedAt) / 1000).toFixed(2)} s using ${data.threadCount} Rayon threads`;
       });
